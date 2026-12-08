@@ -273,7 +273,7 @@ local function preview_render(src, dest)
         preview_render(src, dest)
       end
     end)
-  end)
+  end, vim.api.nvim_buf_get_name(src))
 end
 
 -- Debounced re-render driver: collapses a burst of keystrokes into one spawn,

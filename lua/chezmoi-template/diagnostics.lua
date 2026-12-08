@@ -39,7 +39,7 @@ end
 -- after a newer one cannot bring back an error the newer one cleared.
 local generation = {}
 
-function M.check(buf)
+function M.check(buf, file)
   local gen = (generation[buf] or 0) + 1
   generation[buf] = gen
   local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n") .. "\n"
@@ -51,10 +51,18 @@ function M.check(buf)
       if ret.code == 0 then
         vim.diagnostic.set(ns, buf, {})
       else
-        vim.diagnostic.set(ns, buf, { M.parse(ret.stderr) })
+        local diag = M.parse(ret.stderr)
+          or {
+            lnum = 0,
+            col = 0,
+            message = string.format("chezmoi execute-template exited with code %d", ret.code),
+            severity = vim.diagnostic.severity.ERROR,
+            source = "chezmoi",
+          }
+        vim.diagnostic.set(ns, buf, { diag })
       end
     end)
-  end)
+  end, file)
 end
 
 function M.setup()
@@ -64,8 +72,10 @@ function M.setup()
   vim.api.nvim_create_autocmd("BufWritePost", {
     group = "chezmoi-template.diagnostics",
     callback = function(ctx)
-      if vim.bo[ctx.buf].filetype == "gotmpl" and resolve.is_managed(ctx.file) then
-        M.check(ctx.buf)
+      if
+        vim.bo[ctx.buf].filetype == "gotmpl" and (resolve.is_managed(ctx.file) or resolve.is_config_template(ctx.file))
+      then
+        M.check(ctx.buf, ctx.file)
       end
     end,
   })
