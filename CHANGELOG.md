@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.0.4](https://github.com/dpezto/chezmoi-template.nvim/compare/v3.0.3...v3.0.4) (2026-12-08)
+
+
+### Bug Fixes
+
+* render the config file template with --init ([#55](https://github.com/dpezto/chezmoi-template.nvim/issues/55)) ([7423904](https://github.com/dpezto/chezmoi-template.nvim/commit/74239046b0133b4f2ffdf575a8645993168e225f)), closes [#54](https://github.com/dpezto/chezmoi-template.nvim/issues/54)
+
 ## [3.0.3](https://github.com/dpezto/chezmoi-template.nvim/compare/v3.0.2...v3.0.3) (2026-10-10)
 
 
