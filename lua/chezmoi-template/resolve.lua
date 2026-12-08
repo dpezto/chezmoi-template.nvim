@@ -162,6 +162,28 @@ function M.is_source_state(file)
   return false
 end
 
+-- Config file template formats chezmoi recognizes during `chezmoi init`.
+local CONFIG_FORMATS = { json = true, jsonc = true, toml = true, yaml = true, yml = true }
+
+-- True for the config file template, `.chezmoi.<format>.tmpl` at the root of
+-- the source dir. Symlinks are resolved on both sides: a buffer name is already
+-- resolved, while the configured or reported source dir need not be.
+function M.is_config_template(file)
+  local dir = M.source_dir()
+  if not dir or not file then
+    return false
+  end
+  local ext = vim.fs.basename(vim.fs.normalize(file)):match("^%.chezmoi%.(%w+)%.tmpl$")
+  if not CONFIG_FORMATS[ext] then
+    return false
+  end
+  local function real(path)
+    path = vim.fs.normalize(path)
+    return vim.fs.normalize((vim.uv or vim.loop).fs_realpath(path) or path)
+  end
+  return real(vim.fs.dirname(vim.fs.normalize(vim.fn.fnamemodify(file, ":p")))) == real(dir)
+end
+
 -- Deployed target path for a source file via `chezmoi target-path`.
 -- Returns nil for files with no deploy target (.chezmoitemplates/ partials,
 -- special files) or when chezmoi is unavailable.
@@ -352,11 +374,17 @@ local RENDER_TIMEOUT_MS = 10000
 
 -- Render template text through `chezmoi execute-template` (async).
 -- cb receives the vim.system result ({code, stdout, stderr}).
-function M.execute_template(text, cb)
+-- file is the template's source path. The config file template gets --init,
+-- without which init functions such as writeToStdout are undefined.
+function M.execute_template(text, cb, file)
   if not M.has_chezmoi() then
     return cb({ code = 1, stdout = "", stderr = "chezmoi executable not found" })
   end
-  M.chezmoi({ "execute-template" }, { stdin = text, text = true, timeout = RENDER_TIMEOUT_MS }, cb)
+  local args = { "execute-template" }
+  if file and M.is_config_template(file) then
+    args[#args + 1] = "--init"
+  end
+  M.chezmoi(args, { stdin = text, text = true, timeout = RENDER_TIMEOUT_MS }, cb)
 end
 
 -- Template data (`chezmoi data`), cached per session.

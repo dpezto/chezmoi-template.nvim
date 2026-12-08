@@ -1201,6 +1201,108 @@ do
   fake["execute-template"] = { code = 0, stdout = "rendered ok\n" }
 end
 
+-- the config file template is rendered with --init, which is what defines the
+-- init functions (writeToStdout, promptString, ...); no other template gets it
+do
+  local function scratch(name)
+    local b = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_name(b, name)
+    vim.bo[b].filetype = "gotmpl"
+    return b
+  end
+  local function used_init()
+    return sent["execute-template"] and vim.tbl_contains(sent["execute-template"], "--init")
+  end
+  local function on_write(name)
+    local b = scratch(name)
+    sent["execute-template"] = nil
+    vim.api.nvim_exec_autocmds("BufWritePost", { buffer = b })
+    vim.api.nvim_buf_delete(b, { force = true })
+    return used_init()
+  end
+  local function on_preview(name)
+    local b = scratch(name)
+    vim.api.nvim_set_current_buf(b)
+    sent["execute-template"] = nil
+    vim.cmd("Chezmoi preview")
+    local flag = used_init()
+    vim.cmd("Chezmoi preview")
+    vim.api.nvim_buf_delete(b, { force = true })
+    return flag
+  end
+
+  eq("config template diagnostics use --init", on_write(SRC .. "/.chezmoi.yaml.tmpl"), true)
+  eq("ordinary template diagnostics skip --init", on_write(SRC .. "/dot_init.tmpl"), false)
+  eq("other special files skip --init", on_write(SRC .. "/.chezmoiexternal.toml.tmpl"), false)
+  eq("unsupported config format skips --init", on_write(SRC .. "/.chezmoi.ini.tmpl"), false)
+  eq("partials skip --init", on_write(SRC .. "/.chezmoitemplates/.chezmoi.toml.tmpl"), false)
+  eq("config template preview uses --init", on_preview(SRC .. "/.chezmoi.json.tmpl"), true)
+  eq("ordinary template preview skips --init", on_preview(SRC .. "/dot_initp.tmpl"), false)
+  eq("config template name outside the source dir skips --init", on_preview(SRC .. "x/.chezmoi.toml.tmpl"), false)
+  eq("is_config_template nil -> false", resolve.is_config_template(nil), false)
+
+  -- two-argument execute_template skips --init
+  sent["execute-template"] = nil
+  resolve.execute_template("{{ .chezmoi.os }}", function() end)
+  eq("2-arg execute_template skips --init", used_init(), false)
+
+  -- renaming a previewed buffer to the config template switches to --init
+  do
+    local rb = scratch(SRC .. "/dot_rename_preview.tmpl")
+    vim.api.nvim_set_current_buf(rb)
+    sent["execute-template"] = nil
+    vim.cmd("Chezmoi preview")
+    eq("preview before rename skips --init", used_init(), false)
+    vim.wait(50) -- let the initial render callback clear st.rendering
+    vim.api.nvim_buf_set_name(rb, SRC .. "/.chezmoi.yaml.tmpl")
+    local part = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_name(part, SRC .. "/.chezmoitemplates/rename_trigger.tmpl")
+    sent["execute-template"] = nil
+    vim.api.nvim_exec_autocmds("BufWritePost", { buffer = part })
+    eq("preview after rename uses --init", used_init(), true)
+    vim.cmd("Chezmoi preview")
+    vim.api.nvim_buf_delete(part, { force = true })
+    vim.api.nvim_buf_delete(rb, { force = true })
+  end
+
+  -- nonzero exit with empty stderr (e.g. `{{ exit 1 }}`) surfaces a diagnostic
+  do
+    local eb = scratch(SRC .. "/.chezmoi.yaml.tmpl")
+    fake["execute-template"] = { code = 1, stdout = "", stderr = "" }
+    vim.api.nvim_exec_autocmds("BufWritePost", { buffer = eb })
+    vim.wait(1000, function()
+      return #vim.diagnostic.get(eb) > 0
+    end)
+    local d = vim.diagnostic.get(eb)
+    eq("empty-stderr failure surfaces a diagnostic", #d, 1)
+    eq("empty-stderr diagnostic reports exit code", d[1].message:find("code 1", 1, true) ~= nil, true)
+    vim.api.nvim_buf_delete(eb, { force = true })
+    fake["execute-template"] = { code = 0, stdout = "rendered ok\n" }
+  end
+
+  local real_source_dir = resolve.source_dir
+  ---@diagnostic disable-next-line: duplicate-set-field
+  resolve.source_dir = function()
+    return nil
+  end
+  eq("no source dir means no --init", on_preview(SRC .. "/.chezmoi.yml.tmpl"), false)
+
+  -- buffer names are symlink-resolved while source_dir may not be (needs
+  -- symlink rights, so not on Windows)
+  if vim.fn.has("win32") == 0 then
+    local link = vim.fn.tempname()
+    assert((vim.uv or vim.loop).fs_symlink(SRC, link))
+    ---@diagnostic disable-next-line: duplicate-set-field
+    resolve.source_dir = function()
+      return link .. "/"
+    end
+    eq("symlinked source dir preview uses --init", on_preview(SRC .. "/.chezmoi.jsonc.tmpl"), true)
+    eq("symlinked source dir diagnostics use --init", on_write(SRC .. "/.chezmoi.jsonc.tmpl"), true)
+    os.remove(link)
+  end
+  resolve.source_dir = real_source_dir
+end
+
 -- :Chezmoi! apply with no chezmoi on PATH reports it instead of throwing from
 -- the spawn
 do
