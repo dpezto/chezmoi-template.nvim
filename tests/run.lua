@@ -787,23 +787,176 @@ end
 eq("target_path never spawned for source state", spawns["target-path"], tp_spawns)
 eq("target_path outside source dir still resolves", resolve.target_path(SRC .. "/dot_zshrc.tmpl"), SRC .. "/.zshrc")
 
--- resolve: a source file absent from the managed listing (a source-root
--- README.md, LICENSE) deploys nowhere, but `target-path` answers for it anyway
--- (exit 0, $HOME/<name>) — membership in the listing decides. A miss refetches
--- the listing once so a freshly added file still resolves.
+-- resolve: target_path never blocks on `chezmoi managed`; deployed_target
+-- verifies membership in `chezmoi managed` asynchronously so undeployed source
+-- files (source-root README.md, LICENSE) resolve to nil without blocking the
+-- editor. A miss on a warm cache refetches once so newly added files resolve.
 do
+  local function await_deployed(path)
+    local done, got = false, "unset"
+    resolve.deployed_target(path, function(t)
+      got = t
+      done = true
+    end)
+    vim.wait(1000, function()
+      return done
+    end)
+    return got
+  end
+
   fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" }
   resolve.invalidate()
   local m0 = spawns["managed"] or 0
   local t0 = spawns["target-path"]
-  eq("target_path nil for undeployed source file", resolve.target_path(SRC .. "/README.md"), nil)
-  eq("undeployed miss refetches the listing once", spawns["managed"], m0 + 2)
-  eq("undeployed file never asks target-path", spawns["target-path"], t0)
-  resolve.target_path(SRC .. "/README.md")
-  eq("undeployed verdict cached (no respawn)", spawns["managed"], m0 + 2)
-
+  -- target_path itself does not touch `chezmoi managed`
   fake["target-path"] = { code = 0, stdout = SRC .. "/.zshrc2\n" }
-  eq("listed source file still resolves", resolve.target_path(SRC .. "/dot_zshrc2.tmpl"), SRC .. "/.zshrc2")
+  eq("target_path resolves without spawning managed", resolve.target_path(SRC .. "/dot_zshrc2.tmpl"), SRC .. "/.zshrc2")
+  eq("target_path spawns no managed", spawns["managed"] or 0, m0)
+
+  -- cold cache: one async managed spawn classifies an undeployed file
+  t0 = spawns["target-path"]
+  eq("deployed_target nil for undeployed source file", await_deployed(SRC .. "/README.md"), nil)
+  eq("cold undeployed miss spawns managed once", spawns["managed"], m0 + 1)
+  eq("managed passes --refresh-externals=never", vim.tbl_contains(sent["managed"], "--refresh-externals=never"), true)
+  eq("undeployed file never asks target-path", spawns["target-path"], t0)
+  eq("undeployed verdict cached (no respawn)", await_deployed(SRC .. "/README.md"), nil)
+  eq("undeployed cache hits without respawn", spawns["managed"], m0 + 1)
+
+  -- listed file resolves from the warm cache without respawning managed
+  eq("listed source file resolves", await_deployed(SRC .. "/dot_zshrc2.tmpl"), SRC .. "/.zshrc2")
+  eq("warm hit spawns no managed", spawns["managed"], m0 + 1)
+
+  -- warm-cache miss refetches once so a freshly added file resolves
+  local m1 = spawns["managed"]
+  fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" .. SRC .. "/dot_added.tmpl\n" }
+  fake["target-path"] = { code = 0, stdout = SRC .. "/.added\n" }
+  eq("warm miss refetches and resolves newly added file", await_deployed(SRC .. "/dot_added.tmpl"), SRC .. "/.added")
+  eq("warm miss refetched once", spawns["managed"], m1 + 1)
+
+  -- concurrent callers coalesce onto one in-flight managed spawn
+  resolve.invalidate()
+  local m2 = spawns["managed"]
+  local r1, r2, d1, d2 = nil, nil, false, false
+  resolve.deployed_target(SRC .. "/dot_zshrc2.tmpl", function(t)
+    r1, d1 = t, true
+  end)
+  resolve.deployed_target(SRC .. "/dot_added.tmpl", function(t)
+    r2, d2 = t, true
+  end)
+  vim.wait(1000, function()
+    return d1 and d2
+  end)
+  eq("concurrent deployed_target coalesces to one spawn", spawns["managed"], m2 + 1)
+  eq("coalesced first caller resolves", r1, SRC .. "/.zshrc2")
+  eq("coalesced second caller resolves", r2, SRC .. "/.added")
+
+  -- invalidate() while a fetch is in flight re-dispatches pending waiters on
+  -- the current generation so the original caller sees the fresh listing
+  resolve.invalidate()
+  fake["managed"] = { code = 0, stdout = "" }
+  local stale_got, stale_done = "unset", false
+  resolve.deployed_target(SRC .. "/dot_zshrc2.tmpl", function(t)
+    stale_got, stale_done = t, true
+  end)
+  resolve.invalidate()
+  fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" }
+  vim.wait(1000, function()
+    return stale_done
+  end)
+  eq("in-flight invalidation resolves original waiter on current gen", stale_got, SRC .. "/.zshrc2")
+
+  -- a caller joining an in-flight listing that misses gets one refetch instead
+  -- of caching an undeployed verdict from a listing started before its request
+  resolve.invalidate()
+  fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" }
+  local j1, j2, jd1, jd2 = nil, nil, false, false
+  resolve.deployed_target(SRC .. "/dot_zshrc2.tmpl", function(t)
+    j1, jd1 = t, true
+  end)
+  resolve.deployed_target(SRC .. "/dot_added.tmpl", function(t)
+    j2, jd2 = t, true
+  end)
+  fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" .. SRC .. "/dot_added.tmpl\n" }
+  vim.wait(1000, function()
+    return jd1 and jd2
+  end)
+  eq("initiator resolves from initial listing", j1, SRC .. "/.zshrc2")
+  eq("joiner missing initial listing refetches and resolves", j2, SRC .. "/.added")
+
+  -- concurrent misses coalesce onto one retry instead of N serial spawns
+  resolve.invalidate()
+  fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" }
+  local m_batch = spawns["managed"]
+  local bdone = 0
+  for i = 1, 5 do
+    resolve.deployed_target(SRC .. "/ignored_" .. i .. ".txt", function()
+      bdone = bdone + 1
+    end)
+  end
+  vim.wait(1000, function()
+    return bdone == 5
+  end)
+  eq("5 concurrent cold misses spawn at most 2 listings", spawns["managed"] - m_batch <= 2, true)
+
+  -- strict mode returns nil when managed listing fails
+  resolve.invalidate()
+  fake["managed"] = { code = 1, stdout = "", stderr = "duplicate entry" }
+  local s_got, s_done = "unset", false
+  resolve.deployed_target(SRC .. "/dot_zshrc2.tmpl", function(t)
+    s_got, s_done = t, true
+  end, { strict = true })
+  vim.wait(1000, function()
+    return s_done
+  end)
+  eq("strict deployed_target yields nil on managed failure", s_got, nil)
+  fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" .. SRC .. "/dot_added.tmpl\n" }
+
+  -- a throwing waiter does not drop later waiters sharing the same listing
+  resolve.invalidate()
+  local w_got, w_done = nil, false
+  clear_notes()
+  resolve.deployed_target(SRC .. "/dot_zshrc2.tmpl", function()
+    error("waiter boom")
+  end)
+  resolve.deployed_target(SRC .. "/dot_added.tmpl", function(t)
+    w_got, w_done = t, true
+  end)
+  vim.wait(1000, function()
+    return w_done and has_note("waiter boom")
+  end)
+  eq("waiter error does not drop sibling waiter", w_got, SRC .. "/.added")
+  eq("waiter error is reported", has_note("waiter boom"), true)
+
+  -- a relative path captured at request time survives a mid-flight :cd
+  resolve.invalidate()
+  local saved_cwd = vim.fn.getcwd()
+  vim.cmd("cd " .. vim.fn.fnameescape(SRC))
+  local cd_got, cd_done = nil, false
+  fake["managed"] = { code = 0, stdout = SRC .. "/dot_cdcheck.tmpl\n" }
+  fake["target-path"] = { code = 0, stdout = SRC .. "/.cdcheck\n" }
+  resolve.deployed_target("dot_cdcheck.tmpl", function(t)
+    cd_got, cd_done = t, true
+  end)
+  vim.cmd("cd " .. vim.fn.fnameescape(saved_cwd))
+  vim.wait(1000, function()
+    return cd_done
+  end)
+  eq("relative deployed_target survives mid-flight cd", cd_got, SRC .. "/.cdcheck")
+  eq("target-path received captured absolute path", sent["target-path"][3], SRC .. "/dot_cdcheck.tmpl")
+
+  -- source state short-circuits without spawning; managed failure falls back
+  local m3 = spawns["managed"]
+  eq("deployed_target nil for source state", await_deployed(SRC .. "/.chezmoi.toml.tmpl"), nil)
+  eq("source state skips managed", spawns["managed"], m3)
+  resolve.invalidate()
+  fake["managed"] = { code = 1, stdout = "", stderr = "unsupported" }
+  eq("managed failure falls back to target_path", await_deployed(SRC .. "/dot_zshrc2.tmpl"), SRC .. "/.zshrc2")
+
+  -- sync source_set() still populates and returns the source-absolute set
+  resolve.invalidate()
+  fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" }
+  eq("source_set returns normalized source paths", resolve.source_set()[SRC .. "/dot_zshrc2.tmpl"], true)
+
   fake["target-path"] = { code = 0, stdout = SRC .. "/.zshrc\n" }
 end
 
@@ -877,17 +1030,21 @@ eq("icons.get non-chezmoi -> nil", icons.get("/x/plain.txt"), nil)
 -- inject.seed_buffer: fallback via attribute stripping, .chezmoiignore special-case
 do
   local inject = require("chezmoi-template.inject")
-  fake["managed"] = { code = 0, stdout = "" } -- empty source set -> fallback
+  local prev_target = fake["target-path"]
+  fake["target-path"] = { code = 1, stdout = "" } -- unavailable -> name fallback
   resolve.invalidate()
+  local m0 = spawns["managed"] or 0
   local b = vim.api.nvim_create_buf(false, true)
   inject.seed_buffer(b, SRC .. "/dot_profile.tmpl")
   eq("seed_buffer fallback ft from stripped name", vim.b[b].chezmoi_target_ft, "sh")
+  eq("seed_buffer never spawns managed", spawns["managed"] or 0, m0)
   local b2 = vim.api.nvim_create_buf(false, true)
   inject.seed_buffer(b2, SRC .. "/.chezmoiignore.tmpl")
   eq("seed_buffer .chezmoiignore -> gitignore", vim.b[b2].chezmoi_target_ft, "gitignore")
   local b3 = vim.api.nvim_create_buf(false, true)
   inject.seed_buffer(b3, "/outside/dot_x.tmpl")
   eq("seed_buffer ignores unmanaged files", vim.b[b3].chezmoi_target_ft, nil)
+  fake["target-path"] = prev_target
 end
 
 -- activate the full plugin (commands, autocmds, encryption, diagnostics)
@@ -908,11 +1065,16 @@ require("chezmoi-template.encryption").setup()
 vim.api.nvim_exec_autocmds("FocusGained", {})
 
 -- :Chezmoi target notifies the deploy target
+fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc.tmpl\n" }
+resolve.invalidate()
 local tb = vim.api.nvim_create_buf(true, false)
 vim.api.nvim_buf_set_name(tb, SRC .. "/dot_zshrc.tmpl")
 vim.api.nvim_set_current_buf(tb)
 clear_notes()
 vim.cmd("Chezmoi target")
+vim.wait(1000, function()
+  return has_note(".zshrc")
+end)
 eq("Chezmoi target notifies target path", has_note(".zshrc"), true)
 
 -- :Chezmoi apply applies the buffer target and notifies
@@ -923,6 +1085,21 @@ vim.wait(1000, function()
   return has_note("applied")
 end)
 eq("Chezmoi apply notifies applied target", has_note("applied"), true)
+
+-- :Chezmoi target / apply on an unmanaged or undeployed buffer warn without applying
+do
+  local ub = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_buf_set_name(ub, "/outside/not-chezmoi.txt")
+  vim.api.nvim_set_current_buf(ub)
+  clear_notes()
+  vim.cmd("Chezmoi target")
+  eq("Chezmoi target warns on unmanaged buffer", has_note("no chezmoi target"), true)
+  clear_notes()
+  vim.cmd("Chezmoi apply")
+  eq("Chezmoi apply warns on unmanaged buffer", has_note("no chezmoi target"), true)
+  vim.api.nvim_set_current_buf(tb)
+  vim.api.nvim_buf_delete(ub, { force = true })
+end
 
 -- apply-on-save + diagnostics on BufWritePost (template error -> diagnostic)
 vim.bo[tb].filetype = "gotmpl"
@@ -940,6 +1117,16 @@ vim.wait(1000, function()
   return #vim.diagnostic.get(tb) == 0
 end)
 eq("clean render clears diagnostics", #vim.diagnostic.get(tb), 0)
+
+-- cold-cache :wq drains pending apply-on-save on VimLeavePre so `chezmoi apply`
+-- still spawns before Neovim exits
+do
+  resolve.invalidate()
+  local a0 = spawns["apply"]
+  vim.api.nvim_exec_autocmds("BufWritePost", { buffer = tb })
+  vim.api.nvim_exec_autocmds("VimLeavePre", {})
+  eq("VimLeavePre drains cold-cache apply-on-save", spawns["apply"], a0 + 1)
+end
 
 -- saving chezmoi's own source state reports chezmoi's warnings, never applies
 local sb = vim.api.nvim_create_buf(false, true)
@@ -1531,6 +1718,7 @@ do
 
   -- a template with no deploy target has nothing to mark against, and renders
   -- anyway: .chezmoitemplates/, .chezmoiscripts/, an unapplied file
+  ct.config.preview.diff = true
   fake["target-path"] = { code = 1, stdout = "", stderr = "not managed" }
   resolve.invalidate()
   local nt = vim.api.nvim_create_buf(true, false)
@@ -1542,6 +1730,60 @@ do
   eq("targetless template still previews", preview_buf() ~= nil, true)
   eq("targetless template marks nothing", #marks(preview_buf()), 0)
   vim.cmd("Chezmoi preview")
+
+  -- an ignored template (target-path answers, managed omits it) must not diff
+  -- against an unrelated destination file even when preview.diff is on
+  fake["target-path"] = { code = 0, stdout = deployed .. "\n" }
+  fake["managed"] = { code = 0, stdout = "" }
+  resolve.invalidate()
+  local ig = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_buf_set_name(ig, SRC .. "/README.md.tmpl")
+  vim.bo[ig].filetype = "gotmpl"
+  vim.cmd("silent! only")
+  vim.api.nvim_set_current_buf(ig)
+  fake["execute-template"] = { code = 0, stdout = "completely\ndifferent\n" }
+  vim.cmd("Chezmoi preview")
+  dest = preview_buf()
+  vim.wait(300, function()
+    return vim.api.nvim_buf_get_lines(dest, 0, 1, false)[1] == "completely"
+  end)
+  eq("ignored template preview marks nothing", #marks(dest), 0)
+  eq("ignored template preview leaves winbar bare", vim.wo[vim.fn.bufwinid(dest)].winbar, "")
+  vim.cmd("Chezmoi preview")
+
+  -- failed managed listing also leaves preview unmarked (requires positive membership)
+  fake["managed"] = { code = 1, stdout = "", stderr = "duplicate source" }
+  resolve.invalidate()
+  vim.cmd("Chezmoi preview")
+  dest = preview_buf()
+  vim.wait(300, function()
+    return vim.api.nvim_buf_get_lines(dest, 0, 1, false)[1] == "completely"
+  end)
+  eq("failed managed listing preview marks nothing", #marks(dest), 0)
+  eq("failed managed listing preview leaves winbar bare", vim.wo[vim.fn.bufwinid(dest)].winbar, "")
+  vim.cmd("Chezmoi preview")
+  vim.api.nvim_buf_delete(ig, { force = true })
+
+  -- switching tabs while deployed_target is pending still updates the preview winbar
+  fake["managed"] = { code = 0, stdout = SRC .. "/dot_chezmoi-test-diffme.tmpl\n" }
+  resolve.invalidate()
+  vim.cmd("silent! only")
+  vim.api.nvim_set_current_buf(db)
+  fake["execute-template"] = { code = 0, stdout = "one\nCHANGED\nthree\n" }
+  vim.cmd("Chezmoi preview")
+  dest = preview_buf()
+  vim.cmd("tabnew")
+  vim.wait(1000, function()
+    return #marks(dest) > 0
+  end)
+  vim.cmd("tabclose")
+  eq(
+    "preview diff winbar updates across tabs",
+    vim.wo[vim.fn.bufwinid(dest)].winbar:find("vs deployed", 1, true) ~= nil,
+    true
+  )
+  vim.cmd("Chezmoi preview")
+  ct.config.preview.diff = false
 
   vim.fn.delete(deployed)
   fake["target-path"], fake["managed"] = prev_target, prev_managed
@@ -1582,6 +1824,51 @@ do
   eq("Chezmoi! target lands on the deployed file", bufname(0), deployed)
   eq("Chezmoi! target is not redirected back", has_note("redirected to source"), false)
   vim.api.nvim_buf_delete(0, { force = true })
+
+  -- :Chezmoi! target: switching windows before the listing resolves notifies
+  -- instead of clobbering the other split; an edit error (E37 under nohidden)
+  -- reports the error and leaves redirect working
+  local other = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_buf_set_name(other, SRC .. "/dot_chezmoi-test-other")
+  vim.cmd("silent! only")
+  local src_buf = vim.fn.bufnr(SRC .. "/dot_chezmoi-test-deployed")
+  vim.api.nvim_set_current_buf(src_buf)
+  resolve.invalidate()
+  clear_notes()
+  vim.cmd("Chezmoi! target")
+  vim.cmd("vsplit")
+  vim.api.nvim_set_current_buf(other)
+  vim.wait(1000, function()
+    return has_note("chezmoi-test-deployed")
+  end)
+  eq("Chezmoi! target does not clobber switched window", vim.api.nvim_get_current_buf(), other)
+  eq("Chezmoi! target notifies path when window changed", has_note("chezmoi-test-deployed"), true)
+  vim.cmd("silent! only")
+
+  local prev_hidden = vim.o.hidden
+  vim.o.hidden = false
+  vim.api.nvim_set_current_buf(src_buf)
+  vim.bo[src_buf].modified = true
+  clear_notes()
+  vim.cmd("Chezmoi! target")
+  vim.wait(1000, function()
+    return has_note("E37")
+  end)
+  eq("Chezmoi! target reports E37 under nohidden", has_note("E37"), true)
+  vim.bo[src_buf].modified = false
+  vim.o.hidden = prev_hidden
+  -- opening_target was reset despite E37, so redirect still works afterward
+  local rb2 = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_buf_set_name(rb2, deployed)
+  vim.api.nvim_set_current_buf(rb2)
+  clear_notes()
+  vim.api.nvim_exec_autocmds("BufReadPost", { buffer = rb2 })
+  vim.wait(1000, function()
+    return has_note("redirected to source")
+  end)
+  eq("redirect still works after Chezmoi! target E37", has_note("redirected to source"), true)
+  vim.api.nvim_buf_delete(other, { force = true })
+  vim.api.nvim_buf_delete(src_buf, { force = true })
   vim.fn.delete(deployed)
   fake["target-path"], fake["managed"] = prev_target, prev_managed
   resolve.invalidate()
@@ -1674,7 +1961,8 @@ do
   vim.fn.delete(SRC .. "/pick_walk", "rf")
 
   -- _seed_preview: clears stale vars, reseeds from the entry's source path
-  fake["managed"] = { code = 0, stdout = "" } -- empty source set -> name fallback
+  local prev_target = fake["target-path"]
+  fake["target-path"] = { code = 1, stdout = "" } -- unavailable -> name fallback
   resolve.invalidate()
   local pv = vim.api.nvim_create_buf(false, true)
   vim.b[pv].chezmoi_target_ft = "stale"
@@ -1682,6 +1970,7 @@ do
   eq("seed_preview seeds preview buffer ft", vim.b[pv].chezmoi_target_ft, "sh")
   picker._seed_preview(pv, "/outside/dot_x.tmpl")
   eq("seed_preview clears stale vars for unmanaged paths", vim.b[pv].chezmoi_target_ft, nil)
+  fake["target-path"] = prev_target
 
   -- a running highlighter restarts in the language a plain file already had;
   -- only templates switch to gotmpl (absent here, so that start may fail)
@@ -1905,8 +2194,10 @@ end
 -- inject autocmds: BufReadPre seeds real *.tmpl reads; .chezmoitemplates/
 -- partials get forced to gotmpl on BufReadPost
 do
-  fake["managed"] = { code = 0, stdout = "" } -- empty source set -> name fallback
+  local prev_target = fake["target-path"]
+  fake["target-path"] = { code = 1, stdout = "" } -- unavailable -> name fallback
   resolve.invalidate()
+  local m0 = spawns["managed"] or 0
   -- .json target: filetype detectable from the name alone (deterministic)
   local tmpl = SRC .. "/dot_seed_check.json.tmpl"
   local f = assert(io.open(tmpl, "w"))
@@ -1916,6 +2207,7 @@ do
   local b = vim.api.nvim_get_current_buf()
   eq("BufReadPre seeds target ft for *.tmpl", vim.b[b].chezmoi_target_ft, "json")
   eq("*.tmpl gets gotmpl filetype", vim.bo[b].filetype, "gotmpl")
+  eq("opening *.tmpl spawns no managed", spawns["managed"] or 0, m0)
   vim.api.nvim_buf_delete(b, { force = true })
   os.remove(tmpl)
 
@@ -1932,35 +2224,39 @@ do
   vim.api.nvim_buf_delete(pb, { force = true })
   os.remove(partial)
   vim.fn.delete(SRC .. "/.chezmoitemplates", "d")
+  fake["target-path"] = prev_target
 end
 
 -- inject autocmds: a plain (non-template) managed source is typed from its
--- deployed path — dot_zshrc detects as conf or nothing on its own name
+-- deployed path — dot_zshrc detects as conf or nothing on its own name —
+-- without spawning `chezmoi managed`.
 do
   local plain = SRC .. "/dot_plain_check"
   local f = assert(io.open(plain, "w"))
   f:write("# plain\nexport PLAIN=1\n")
   f:close()
-  local prev_target, prev_managed = fake["target-path"], fake["managed"]
-  -- not in the managed listing (undeployed): no target, filetype untouched.
+  local prev_target = fake["target-path"]
+  -- no deploy target (target-path fails): filetype untouched.
   -- First, because a positive target_path mapping survives invalidate().
-  fake["managed"] = { code = 0, stdout = "" }
+  fake["target-path"] = { code = 1, stdout = "" }
   resolve.invalidate()
+  local m0 = spawns["managed"] or 0
   vim.cmd.edit(vim.fn.fnameescape(plain))
   local b = vim.api.nvim_get_current_buf()
-  eq("undeployed plain file keeps its own filetype", vim.bo[b].filetype ~= "zsh", true)
+  eq("plain file without target keeps its own filetype", vim.bo[b].filetype ~= "zsh", true)
+  eq("opening plain source without target spawns no managed", spawns["managed"] or 0, m0)
   vim.api.nvim_buf_delete(b, { force = true })
 
-  fake["managed"] = { code = 0, stdout = plain .. "\n" }
   fake["target-path"] = { code = 0, stdout = SRC .. "/.zshrc\n" }
   resolve.invalidate()
   vim.cmd.edit(vim.fn.fnameescape(plain))
   b = vim.api.nvim_get_current_buf()
   eq("plain managed file typed as its target", vim.bo[b].filetype, "zsh")
   eq("plain managed file seeds target ft", vim.b[b].chezmoi_target_ft, "zsh")
+  eq("opening plain managed source spawns no managed", spawns["managed"] or 0, m0)
   vim.api.nvim_buf_delete(b, { force = true })
   os.remove(plain)
-  fake["target-path"], fake["managed"] = prev_target, prev_managed
+  fake["target-path"] = prev_target
   resolve.invalidate()
 end
 
@@ -2266,7 +2562,8 @@ end
 -- pattern is portable — on Windows seed_buffer normalizes the backslash path
 -- before matching (that OS-specific leg is verified by the Windows CI run).
 do
-  fake["managed"] = { code = 0, stdout = "" } -- empty set -> name-based ft fallback
+  local prev_target = fake["target-path"]
+  fake["target-path"] = { code = 1, stdout = "" } -- unavailable -> name-based ft fallback
   resolve.invalidate()
   ct.config.inject.exclude = { "dot_config/excluded" } -- pattern spans a "/"
   local xb = vim.api.nvim_create_buf(false, true)
@@ -2278,6 +2575,7 @@ do
   require("chezmoi-template.inject").seed_buffer(yb, SRC .. "/dot_included.json.tmpl")
   eq("non-excluded still seeds target ft", vim.b[yb].chezmoi_target_ft, "json")
   ct.config.inject.exclude = {}
+  fake["target-path"] = prev_target
 end
 
 -- the inject-chezmoi! directive itself: it is what injects, so it has to honor

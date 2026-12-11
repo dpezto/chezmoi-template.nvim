@@ -63,18 +63,10 @@ function M.seed_buffer(buf, file)
       return
     end
   end
-  -- No deploy target (.chezmoitemplates/ partials, .chezmoiscripts/):
-  -- infer from the attribute-stripped basename (run_once_foo.sh.tmpl -> foo.sh).
-  -- The prefetched source set (one spawn per session) skips the doomed
-  -- per-file `target-path` spawn for exactly those files.
-  local sset = resolve.source_set()
-  local fallback = resolve.resolve_path(vim.fn.fnamemodify(file, ":t"))
-  local target
-  if sset and not sset[vim.fs.normalize(vim.fn.fnamemodify(file, ":p"))] then
-    target = fallback
-  else
-    target = resolve.target_path(file) or fallback
-  end
+  -- No deploy target (.chezmoitemplates/ partials, .chezmoiscripts/, or
+  -- chezmoi unavailable): target_path() returns nil without spawning, so fall
+  -- back to the attribute-stripped basename (run_once_foo.sh.tmpl -> foo.sh).
+  local target = resolve.target_path(file) or resolve.resolve_path(vim.fn.fnamemodify(file, ":t"))
   local ft
   if target:match("^%.chezmoiignore") or target:match("^%.chezmoiremove") then
     ft = "gitignore"

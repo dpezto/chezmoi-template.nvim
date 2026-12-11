@@ -132,11 +132,6 @@ end
 
 local target_cache = {}
 
--- Absolute *source* paths of all managed files (declared here because
--- target_path below reads it). See M.source_set.
----@type table|false|nil
-local source_set_cache
-
 -- True for a source-dir entry chezmoi does not deploy: anything whose path
 -- relative to the source dir has a dot-prefixed component. That is chezmoi's
 -- own rule — `.chezmoi.<fmt>.tmpl`, `.chezmoiignore`, `.chezmoidata/`,
@@ -186,40 +181,26 @@ end
 
 -- Deployed target path for a source file via `chezmoi target-path`.
 -- Returns nil for files with no deploy target (.chezmoitemplates/ partials,
--- special files) or when chezmoi is unavailable.
+-- special files) or when chezmoi is unavailable. Does not consult
+-- `chezmoi managed` (which unpacks every archive external and can block for
+-- seconds); callers that must skip undeployed source files use
+-- deployed_target() asynchronously.
 function M.target_path(file)
-  local cached = target_cache[file]
+  local abs = vim.fs.normalize(vim.fn.fnamemodify(file, ":p"))
+  local cached = target_cache[abs]
   if cached ~= nil then
     return cached or nil
   end
-  if M.is_source_state(file) then
-    target_cache[file] = false
+  if M.is_source_state(abs) then
+    target_cache[abs] = false
     return nil
   end
   if not M.has_chezmoi() then
     return nil
   end
-  -- Dot entries are not the only undeployed source files: chezmoi also skips
-  -- e.g. a source-root README.md, yet `target-path` still echoes $HOME/README.md
-  -- and exits 0, so apply would fail with "not managed". Names can't classify
-  -- these (a nested dot_config/nvim/README.md IS managed) — only membership in
-  -- the managed listing can. A miss refetches the listing once, so a file added
-  -- after the cache was built still resolves.
-  local set = M.source_set()
-  if set then
-    local abs = vim.fs.normalize(vim.fn.fnamemodify(file, ":p"))
-    if not set[abs] then
-      source_set_cache = nil
-      set = M.source_set()
-      if set and not set[abs] then
-        target_cache[file] = false
-        return nil
-      end
-    end
-  end
-  local ret = M.chezmoi({ "target-path", file }, { text = true }):wait()
+  local ret = M.chezmoi({ "target-path", abs }, { text = true }):wait()
   local target = ret.code == 0 and vim.trim(ret.stdout) or false
-  target_cache[file] = target
+  target_cache[abs] = target
   return target or nil
 end
 
@@ -271,21 +252,30 @@ function M.target_ft(target)
   end
 end
 
+local function parse_managed_set(stdout)
+  local set = {}
+  for line in stdout:gmatch("[^\n]+") do
+    set[vim.fs.normalize(line)] = true
+  end
+  return set
+end
+
 -- One `chezmoi managed` spawn -> set of normalized paths, or nil on failure
 -- (missing binary, old chezmoi without the path style, no config).
+-- --refresh-externals=never prevents network fetches when externals expire.
 local function managed_listing(style)
   if not M.has_chezmoi() then
     return nil
   end
-  local ret = M.chezmoi({ "managed", "--path-style", style, "--include", "files" }, { text = true }):wait()
+  local ret = M.chezmoi(
+    { "managed", "--refresh-externals=never", "--path-style", style, "--include", "files" },
+    { text = true }
+  )
+    :wait()
   if ret.code ~= 0 then
     return nil
   end
-  local set = {}
-  for line in ret.stdout:gmatch("[^\n]+") do
-    set[vim.fs.normalize(line)] = true
-  end
-  return set
+  return parse_managed_set(ret.stdout)
 end
 
 -- Absolute target paths of all managed files (single spawn; O(1) lookups).
@@ -298,15 +288,113 @@ function M.managed_set()
   return managed_cache
 end
 
--- Absolute *source* paths of all managed files. Lets BufReadPre skip a doomed
--- per-file `target-path` spawn for source files with no deploy target
--- (partials, scripts). Returns nil when the listing is unavailable so callers
--- fall back to target_path.
+-- Absolute *source* paths of all managed files. Returns nil when the listing
+-- is unavailable.
+---@type table|false|nil
+local source_set_cache
+local source_set_seq = 0
+local source_set_cache_seq = 0
+
 function M.source_set()
   if source_set_cache == nil then
+    source_set_seq = source_set_seq + 1
     source_set_cache = managed_listing("source-absolute") or false
+    source_set_cache_seq = source_set_seq
   end
   return source_set_cache or nil
+end
+
+-- Async state for source_set_cache: coalesces concurrent callers onto one
+-- in-flight `chezmoi managed` spawn and re-dispatches waiters on the current
+-- generation if invalidate() runs while a listing is in flight.
+---@type fun(set: table|nil, seq: integer)[]|nil
+local source_set_waiters
+local source_set_gen = 0
+-- Source files confirmed absent from a fresh `chezmoi managed` listing;
+-- cleared on invalidate() so newly-added files resolve.
+local undeployed_cache = {}
+
+local function call_waiter(fn, set, seq)
+  local ok, err = pcall(fn, set, seq)
+  if not ok then
+    vim.schedule(function()
+      vim.notify(tostring(err), vim.log.levels.ERROR)
+    end)
+  end
+end
+
+local function source_set_async(cb, force)
+  if not force and source_set_cache ~= nil then
+    return call_waiter(cb, source_set_cache or nil, source_set_cache_seq)
+  end
+  if source_set_waiters then
+    source_set_waiters[#source_set_waiters + 1] = cb
+    return
+  end
+  if force then
+    source_set_cache = nil
+  end
+  local waiters = { cb }
+  source_set_waiters = waiters
+  local gen = source_set_gen
+  source_set_seq = source_set_seq + 1
+  local seq = source_set_seq
+  M.chezmoi(
+    { "managed", "--refresh-externals=never", "--path-style", "source-absolute", "--include", "files" },
+    { text = true },
+    function(ret)
+      vim.schedule(function()
+        if source_set_gen ~= gen then
+          for _, fn in ipairs(waiters) do
+            source_set_async(fn, false)
+          end
+          return
+        end
+        local val = ret.code == 0 and parse_managed_set(ret.stdout) or false
+        source_set_cache = val
+        source_set_cache_seq = seq
+        source_set_waiters = nil
+        for _, fn in ipairs(waiters) do
+          call_waiter(fn, val or nil, seq)
+        end
+      end)
+    end
+  )
+end
+
+-- Deployed target path for a source file, verified asynchronously against
+-- `chezmoi managed` so undeployed source files (e.g. a source-root README.md
+-- in .chezmoiignore) resolve to nil without blocking the editor. A miss on a
+-- listing started before this request refetches once so freshly added files
+-- still resolve. With opts.strict = true, a failed managed listing yields nil
+-- rather than falling back to target_path().
+function M.deployed_target(file, cb, opts)
+  if M.is_source_state(file) or not M.has_chezmoi() then
+    return cb(nil)
+  end
+  local abs = vim.fs.normalize(vim.fn.fnamemodify(file, ":p"))
+  if undeployed_cache[abs] then
+    return cb(nil)
+  end
+  local req_seq = source_set_seq
+  local strict = opts and opts.strict
+  local function on_set(set, seq)
+    if not set then
+      if strict then
+        return cb(nil)
+      end
+      return cb(M.target_path(abs))
+    end
+    if not set[abs] then
+      if seq <= req_seq then
+        return source_set_async(on_set, true)
+      end
+      undeployed_cache[abs] = true
+      return cb(nil)
+    end
+    cb(M.target_path(abs))
+  end
+  source_set_async(on_set, false)
 end
 
 -- Ordered array of normalized paths for a managed listing style, or nil.
@@ -314,7 +402,11 @@ local function managed_array(style)
   if not M.has_chezmoi() then
     return nil
   end
-  local ret = M.chezmoi({ "managed", "--path-style", style, "--include", "files" }, { text = true }):wait()
+  local ret = M.chezmoi(
+    { "managed", "--refresh-externals=never", "--path-style", style, "--include", "files" },
+    { text = true }
+  )
+    :wait()
   if ret.code ~= 0 then
     return nil
   end
@@ -414,6 +506,9 @@ end
 function M.invalidate()
   managed_cache = nil
   source_set_cache = nil
+  source_set_waiters = nil
+  source_set_gen = source_set_gen + 1
+  undeployed_cache = {}
   data_cache = nil
   for file, target in pairs(target_cache) do
     if target == false then

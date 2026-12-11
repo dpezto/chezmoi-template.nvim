@@ -11,12 +11,12 @@ local notify = require("chezmoi-template").notify
 -- redirect autocmd does not bounce it straight back to the source.
 local opening_target = false
 
-local function buf_target(buf)
+local function buf_deployed_target(buf, cb)
   local file = vim.api.nvim_buf_get_name(buf or 0)
   if file == "" or not resolve.is_managed(file) then
-    return nil
+    return cb(nil)
   end
-  return resolve.target_path(file)
+  resolve.deployed_target(file, cb)
 end
 
 -- 'includeexpr' for managed buffers, so `gf` on a name inside
@@ -39,10 +39,14 @@ function M.includeexpr(fname)
 end
 
 -- chezmoi apply, whole state or a single target (async)
-local function apply(target)
+local function apply(target, on_done)
   -- vim.system throws on a missing executable; report it like any failure
   if not resolve.has_chezmoi() then
-    return notify("apply failed: chezmoi executable not found", vim.log.levels.ERROR)
+    notify("apply failed: chezmoi executable not found", vim.log.levels.ERROR)
+    if on_done then
+      on_done()
+    end
+    return
   end
   local args = { "apply" }
   if require("chezmoi-template").config.apply.force then
@@ -53,6 +57,9 @@ local function apply(target)
   end
   resolve.chezmoi(args, { text = true }, function(ret)
     vim.schedule(function()
+      if on_done then
+        on_done()
+      end
       if ret.code == 0 then
         if require("chezmoi-template").config.apply.notify then
           notify("applied " .. (target and vim.fn.fnamemodify(target, ":~") or "all targets"))
@@ -160,8 +167,8 @@ end
 -- holds until something changes it, so they live here rather than in a
 -- notification that scrolls away seconds after the fact.
 local function refresh_winbar(st, dest)
-  local win = vim.fn.bufwinid(dest)
-  if win == -1 then
+  local wins = vim.fn.win_findbuf(dest)
+  if #wins == 0 then
     return
   end
   local parts = {}
@@ -174,7 +181,10 @@ local function refresh_winbar(st, dest)
   if st and st.winbar ~= "" then
     parts[#parts + 1] = st.winbar
   end
-  vim.wo[win].winbar = table.concat(parts, "  ")
+  local bar = table.concat(parts, "  ")
+  for _, win in ipairs(wins) do
+    vim.wo[win].winbar = bar
+  end
 end
 
 -- Flip the stale marker. Set when the template fails to render, so the frozen
@@ -326,9 +336,6 @@ local function preview_toggle()
   local target_ft = vim.b[src].chezmoi_target_ft
   local src_file = vim.api.nvim_buf_get_name(src)
   local target = resolve.target_path(src_file)
-  -- Nothing deployed to compare against: .chezmoitemplates/, .chezmoiscripts/,
-  -- an unapplied new file. Render unmarked rather than refuse.
-  local diff = cfg.diff and target ~= nil
   local src_win = vim.api.nvim_get_current_win()
 
   vim.cmd((cfg.split == "horizontal" and "" or "vertical ") .. "botright new")
@@ -346,16 +353,18 @@ local function preview_toggle()
     vim.bo[dest].filetype = target_ft
   end
   map_close(dest)
-  local base_winbar = diff and ("vs deployed  " .. vim.fn.fnamemodify(target, ":~")) or ""
   if vim.api.nvim_win_is_valid(src_win) then
     vim.api.nvim_set_current_win(src_win)
   end
 
+  -- Diff activates only after deployed_target() confirms the source is
+  -- deployed, so ignored templates (e.g. README.md.tmpl) render unmarked
+  -- rather than diffing against an unrelated destination file.
   local st = {
     dest = dest,
-    diff = diff,
-    target = target,
-    winbar = base_winbar,
+    diff = false,
+    target = nil,
+    winbar = "",
     timer = cfg.live and uv.new_timer() or nil,
     tick = -1,
     rendering = false,
@@ -439,6 +448,20 @@ local function preview_toggle()
   })
 
   preview_render(src, dest)
+  if cfg.diff and src_file ~= "" and resolve.is_managed(src_file) then
+    resolve.deployed_target(src_file, function(deployed)
+      if not deployed or preview_state[src] ~= st or not vim.api.nvim_buf_is_valid(dest) then
+        return
+      end
+      st.diff = true
+      st.target = deployed
+      st.winbar = "vs deployed  " .. vim.fn.fnamemodify(deployed, ":~")
+      refresh_winbar(st, dest)
+      if st.last_output ~= nil then
+        mark_diff(dest, deployed, vim.api.nvim_buf_get_lines(dest, 0, -1, false))
+      end
+    end, { strict = true })
+  end
 end
 
 -- Whether a preview split is open for a buffer. Public so a statusline or a
@@ -460,28 +483,34 @@ local subcommands = {
       if ctx.bang then
         return apply(nil)
       end
-      local target = buf_target(0)
-      if not target then
-        return notify("buffer has no chezmoi target (use :Chezmoi! apply for all)", vim.log.levels.WARN)
-      end
-      apply(target)
+      buf_deployed_target(0, function(target)
+        if not target then
+          return notify("buffer has no chezmoi target (use :Chezmoi! apply for all)", vim.log.levels.WARN)
+        end
+        apply(target)
+      end)
     end,
   },
 
   target = {
     desc = "show current buffer's deploy target (! = open it)",
     run = function(ctx)
-      local target = buf_target(0)
-      if not target then
-        return notify("buffer has no chezmoi target", vim.log.levels.WARN)
-      end
-      if ctx.bang then
+      local win = vim.api.nvim_get_current_win()
+      local buf = vim.api.nvim_get_current_buf()
+      buf_deployed_target(buf, function(target)
+        if not target then
+          return notify("buffer has no chezmoi target", vim.log.levels.WARN)
+        end
+        if not ctx.bang or vim.api.nvim_get_current_win() ~= win or vim.api.nvim_get_current_buf() ~= buf then
+          return notify(vim.fn.fnamemodify(target, ":~"))
+        end
         opening_target = true
-        vim.cmd.edit(vim.fn.fnameescape(target))
+        local ok, err = pcall(vim.cmd.edit, vim.fn.fnameescape(target))
         opening_target = false
-      else
-        notify(vim.fn.fnamemodify(target, ":~"))
-      end
+        if not ok then
+          notify(tostring(err), vim.log.levels.ERROR)
+        end
+      end)
     end,
   },
 
@@ -655,12 +684,16 @@ end
 -- Last chezmoi warning reported after a source-state write, so a standing one
 -- is not repeated on every save. nil = nothing outstanding.
 local last_warning
+-- Count of in-flight BufWritePost deployed_target() lookups so VimLeavePre
+-- drains `:wq` before exiting instead of dropping apply-on-save.
+local pending_saves = 0
 
 function M.setup()
   local config = require("chezmoi-template").config
   vim.api.nvim_create_augroup("chezmoi-template.commands", { clear = true })
   define_commands()
   last_warning = nil
+  pending_saves = 0
 
   vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile" }, {
     group = "chezmoi-template.commands",
@@ -707,9 +740,30 @@ function M.setup()
             end
           end)
         end
-        local target = resolve.target_path(ctx.file)
-        if target then
-          apply(target)
+        pending_saves = pending_saves + 1
+        resolve.deployed_target(ctx.file, function(target)
+          if target then
+            apply(target, function()
+              pending_saves = math.max(0, pending_saves - 1)
+            end)
+          else
+            pending_saves = math.max(0, pending_saves - 1)
+          end
+        end)
+      end,
+    })
+    -- Drain in-flight apply-on-save lookups and subprocesses on exit so `:wq`
+    -- on a cold cache does not exit before `chezmoi apply` completes.
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+      group = "chezmoi-template.commands",
+      callback = function()
+        if pending_saves > 0 then
+          local done = vim.wait(10000, function()
+            return pending_saves == 0
+          end)
+          if not done then
+            notify("apply-on-save timed out waiting for chezmoi", vim.log.levels.WARN)
+          end
         end
       end,
     })
