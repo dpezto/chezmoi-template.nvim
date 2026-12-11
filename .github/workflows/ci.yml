@@ -32,7 +32,17 @@ jobs:
         neovim: [stable, nightly]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: rhysd/action-setup-vim@febef33995d6649302e9d88dda81e071b68f16a7 # v1
+      # action-setup-vim unpacks Neovim with `unzip`, which windows-latest
+      # (image 20261207) no longer has; Expand-Archive needs nothing extra.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\nvim-win64.zip"
+          Invoke-WebRequest "https://github.com/neovim/neovim/releases/download/${{ matrix.neovim }}/nvim-win64.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\nvim-win64\bin"
+      - if: runner.os != 'Windows'
+        uses: rhysd/action-setup-vim@febef33995d6649302e9d88dda81e071b68f16a7 # v1
         with:
           neovim: true
           version: ${{ matrix.neovim }}
