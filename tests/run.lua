@@ -1,53 +1,119 @@
 local format = require("chezmoi-template.format")
+local diagnostics = require("chezmoi-template.diagnostics")
+local blink = require("chezmoi-template.blink")
+local resolve = require("chezmoi-template.resolve")
+local uv = vim.uv or vim.loop
 
 local failures = 0
 
-local function run_case(name, target_ft, input, expected, check_masked)
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.b[buf].chezmoi_target_ft = target_ft
-  local result, done
-  format.formatter.format(nil, { buf = buf }, input, function(err, out)
-    assert(not err, ("%s: formatter error: %s"):format(name, tostring(err)))
-    result = out
-    done = true
-  end)
-  vim.wait(5000, function()
-    return done
-  end)
-  assert(done, name .. ": formatter did not finish")
-
-  local ok = #result == #expected
-  if ok then
-    for i = 1, #expected do
-      if result[i] ~= expected[i] then
-        ok = false
-        break
-      end
-    end
-  end
-  if not ok then
+local function eq(name, got, want)
+  if not vim.deep_equal(got, want) then
     failures = failures + 1
-    print("FAIL " .. name)
-    for i = 1, math.max(#result, #expected) do
-      if result[i] ~= expected[i] then
-        print(("  line %d\n    want: [%s]\n    got:  [%s]"):format(i, tostring(expected[i]), tostring(result[i])))
-      end
-    end
-  elseif check_masked then
-    local merr = check_masked(_G.captured_masked)
-    if merr then
-      failures = failures + 1
-      print("FAIL " .. name .. " (masked check): " .. merr)
-    else
-      print("ok   " .. name)
-    end
+    print(("FAIL %s\n  want: %s\n  got:  %s"):format(name, vim.inspect(want), vim.inspect(got)))
   else
     print("ok   " .. name)
   end
 end
 
--- 1. zsh: nested directives round-trip; interior indent normalized
-run_case("zsh nested if/range", "zsh", {
+local function wait_for(pred, ms)
+  return vim.wait(ms or 1000, pred)
+end
+
+-- Drain two nested vim.schedule hops (sufficient for stubbed sync-callback chains).
+local function flush()
+  local done = false
+  vim.schedule(function()
+    vim.schedule(function()
+      done = true
+    end)
+  end)
+  wait_for(function()
+    return done
+  end)
+end
+
+local function make_buf(name, opts)
+  opts = opts or {}
+  local b = vim.api.nvim_create_buf(opts.listed == true, opts.listed ~= true)
+  if name then
+    vim.api.nvim_buf_set_name(b, name)
+  end
+  if opts.ft then
+    vim.bo[b].filetype = opts.ft
+  end
+  if opts.target_ft then
+    vim.b[b].chezmoi_target_ft = opts.target_ft
+  end
+  if opts.lines then
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, opts.lines)
+  end
+  if opts.current then
+    vim.api.nvim_set_current_buf(b)
+  end
+  return b
+end
+
+local function write_bytes(path, data)
+  local f = assert(io.open(path, "wb"))
+  f:write(data)
+  f:close()
+end
+
+local function read_bytes(path)
+  local f = assert(io.open(path, "rb"))
+  local d = f:read("*a")
+  f:close()
+  return d
+end
+
+local function with_file(path, data, fn)
+  write_bytes(path, data)
+  local ok, err = pcall(fn, path)
+  os.remove(path)
+  if not ok then
+    error(err, 0)
+  end
+end
+
+-- ==== Format tests ====================================================
+
+local function run_format(input, opts)
+  opts = opts or {}
+  local buf = make_buf(opts.name, { target_ft = opts.ft })
+  _G.conform_reject = opts.reject
+  _G.conform_transform = opts.transform
+  _G.conform_none = opts.none
+  _G.captured_masked, _G.captured_name = nil, nil
+  local got_err, got_out, done
+  format.formatter.format(nil, { buf = buf }, input, function(err, out)
+    got_err, got_out, done = err, out, true
+  end)
+  wait_for(function()
+    return done
+  end, 5000)
+  _G.conform_reject, _G.conform_transform, _G.conform_none = nil, nil, nil
+  vim.api.nvim_buf_delete(buf, { force = true })
+  assert(done, "formatter did not finish")
+  return got_err, got_out
+end
+
+-- nil `expected` means round-trip identical to `input`.
+local function fmt_case(name, ft, input, expected, opts)
+  opts = opts or {}
+  opts.ft = ft
+  local err, out = run_format(input, opts)
+  assert(not err, ("%s: formatter error: %s"):format(name, tostring(err)))
+  eq(name, out, expected or input)
+  if opts.check_masked then
+    local merr = opts.check_masked(_G.captured_masked)
+    if merr then
+      failures = failures + 1
+      print("FAIL " .. name .. " (masked): " .. merr)
+    end
+  end
+end
+
+fmt_case("zsh nested if/range", "zsh", {
   '{{- if eq .chezmoi.os "darwin" }}',
   "{{- range .paths }}",
   'export PATH="{{ . }}:$PATH"',
@@ -65,80 +131,68 @@ run_case("zsh nested if/range", "zsh", {
   "{{- end }}",
 })
 
--- 2. toml: inline template after `=` masked as a quoted token, restored intact
-run_case("toml inline value", "toml", {
-  "[data]",
-  "hostname = {{ .chezmoi.hostname | quote }}",
-}, {
-  "[data]",
-  "hostname = {{ .chezmoi.hostname | quote }}",
-}, function(masked)
-  for _, l in ipairs(masked) do
-    if l:match("^hostname") and not l:match('= "') then
-      return "inline placeholder after = is not quoted: " .. l
+fmt_case("toml inline value", "toml", { "[data]", "hostname = {{ .chezmoi.hostname | quote }}" }, nil, {
+  check_masked = function(masked)
+    for _, l in ipairs(masked) do
+      if l:match("^hostname") and not l:match('= "') then
+        return "inline placeholder after = is not quoted: " .. l
+      end
     end
-  end
-end)
-
--- 3. json target: comment placeholders must be // (jsonc path)
-run_case("json whole-line directive", "json", {
-  "{",
-  "{{- if .work }}",
-  '  "email": {{ .work_email | quote }},',
-  "{{- end }}",
-  '  "name": "x"',
-  "}",
-}, {
-  "{",
-  "{{- if .work }}",
-  '  "email": {{ .work_email | quote }},',
-  "{{- end }}",
-  '  "name": "x"',
-  "}",
-}, function(masked)
-  for _, l in ipairs(masked) do
-    if l:match("CHEZMOI_TMPL_%d+$") and not l:match("^%s*//") then
-      return "whole-line placeholder is not a // comment: " .. l
-    end
-  end
-end)
-
--- 4. html target: block commentstring — placeholder must be a CLOSED comment
-run_case("html block comment placeholder", "html", {
-  "<html>",
-  "{{- if .fancy }}",
-  "<body>hi</body>",
-  "{{- end }}",
-  "</html>",
-}, {
-  "<html>",
-  "{{- if .fancy }}",
-  "<body>hi</body>",
-  "{{- end }}",
-  "</html>",
-}, function(masked)
-  for _, l in ipairs(masked) do
-    if l:find("<!--", 1, true) and not l:find("-->", 1, true) then
-      return "unclosed comment placeholder: " .. l
-    end
-  end
-end)
-
--- 5. collision: file already contains the sentinel literally
-run_case("sentinel collision", "sh", {
-  'echo "CHEZMOI_TMPL_1"',
-  "{{- if .x }}",
-  'echo "CHEZMOI_TMPL_2 stays"',
-  "{{- end }}",
-}, {
-  'echo "CHEZMOI_TMPL_1"',
-  "{{- if .x }}",
-  'echo "CHEZMOI_TMPL_2 stays"',
-  "{{- end }}",
+  end,
 })
 
--- 6. directive-interior indenter: installer-style block, mispadded input
-run_case("directive indent depths", "sh", {
+fmt_case(
+  "json whole-line directive",
+  "json",
+  {
+    "{",
+    "{{- if .work }}",
+    '  "email": {{ .work_email | quote }},',
+    "{{- end }}",
+    '  "name": "x"',
+    "}",
+  },
+  nil,
+  {
+    check_masked = function(masked)
+      for _, l in ipairs(masked) do
+        if l:match("CHEZMOI_TMPL_%d+$") and not l:match("^%s*//") then
+          return "whole-line placeholder is not a // comment: " .. l
+        end
+      end
+    end,
+  }
+)
+
+fmt_case(
+  "html block comment placeholder",
+  "html",
+  {
+    "<html>",
+    "{{- if .fancy }}",
+    "<body>hi</body>",
+    "{{- end }}",
+    "</html>",
+  },
+  nil,
+  {
+    check_masked = function(masked)
+      for _, l in ipairs(masked) do
+        if l:find("<!--", 1, true) and not l:find("-->", 1, true) then
+          return "unclosed comment placeholder: " .. l
+        end
+      end
+    end,
+  }
+)
+
+fmt_case(
+  "sentinel collision",
+  "sh",
+  { 'echo "CHEZMOI_TMPL_1"', "{{- if .x }}", 'echo "CHEZMOI_TMPL_2 stays"', "{{- end }}" }
+)
+
+fmt_case("directive indent depths", "sh", {
   "{{- $os := .chezmoi.os }}",
   "{{- range $name, $spec := .apps }}",
   '{{- $roles := get $spec "role" }}',
@@ -162,344 +216,162 @@ run_case("directive indent depths", "sh", {
   "{{- end }}",
 })
 
--- 7. multi-line action span restored verbatim
-run_case("multi-line span", "sh", {
-  "{{- /* header comment",
-  "       spanning lines */}}",
-  "echo hi",
-}, {
-  "{{- /* header comment",
-  "       spanning lines */}}",
-  "echo hi",
+fmt_case("multi-line span", "sh", { "{{- /* header comment", "       spanning lines */}}", "echo hi" })
+
+fmt_case("toml inline key fragment", "toml", { "[data]", "is_{{ $r }} = {{ has $r $roles }}" }, nil, {
+  check_masked = function(masked)
+    for _, l in ipairs(masked) do
+      if l:match('^is_"') then
+        return "key-position placeholder was quoted: " .. l
+      end
+    end
+  end,
 })
 
--- 8. toml: a template spliced into a BARE KEY must stay unquoted — quoting it
--- there splits the identifier (`is_"TOKEN" = …`) and taplo rejects the file.
-run_case("toml inline key fragment", "toml", {
-  "[data]",
-  "is_{{ $r }} = {{ has $r $roles }}",
-}, {
-  "[data]",
-  "is_{{ $r }} = {{ has $r $roles }}",
-}, function(masked)
-  for _, l in ipairs(masked) do
-    if l:match('^is_"') then
-      return "key-position placeholder was quoted: " .. l
-    end
-  end
-end)
+fmt_case(
+  "coarse fallback on unmaskable lines",
+  "toml",
+  {
+    "[d]",
+    "{{ if .on }}k = 1{{ end }}",
+    "k = {{ .x }}suffix",
+  },
+  nil,
+  {
+    reject = function(masked)
+      for _, l in ipairs(masked) do
+        if l:match("CHEZMOI_TMPL_%d+_%d+") then
+          return true
+        end
+      end
+    end,
+    check_masked = function(masked)
+      for i = 2, 3 do
+        if not masked[i]:match("^#%s*CHEZMOI_TMPL_%d+$") then
+          return "line " .. i .. " is not a whole-line comment placeholder: " .. masked[i]
+        end
+      end
+    end,
+  }
+)
 
--- 9. coarse fallback: some lines have no valid token form — a control-flow pair
--- wrapping content, or a template glued to a bare word. Rather than failing the
--- whole file, those are re-masked as inert comment placeholders so the rest of
--- the file still formats and the lines themselves round-trip untouched.
-_G.conform_reject = function(masked)
-  for _, l in ipairs(masked) do
-    if l:match("CHEZMOI_TMPL_%d+_%d+") then -- reject any fine (token) masking
-      return true
-    end
-  end
-end
-run_case("coarse fallback on unmaskable lines", "toml", {
-  "[d]",
-  "{{ if .on }}k = 1{{ end }}",
-  "k = {{ .x }}suffix",
-}, {
-  "[d]",
-  "{{ if .on }}k = 1{{ end }}",
-  "k = {{ .x }}suffix",
-}, function(masked)
-  for i = 2, 3 do
-    if not masked[i]:match("^#%s*CHEZMOI_TMPL_%d+$") then
-      return "line " .. i .. " is not a whole-line comment placeholder: " .. masked[i]
-    end
-  end
-end)
-_G.conform_reject = nil
-
--- a target with no formatter returns the input untouched, without an error
--- and without running conform (no second, coarse attempt either)
 do
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.b[buf].chezmoi_target_ft = "gitconfig"
-  _G.conform_none = true
-  _G.captured_masked = nil
   local input = { "[user]", "  name = {{ .name }}" }
-  local got_err, got, done
-  format.formatter.format(nil, { buf = buf }, input, function(err, out)
-    got_err, got, done = err, out, true
-  end)
-  vim.wait(5000, function()
-    return done
-  end)
-  _G.conform_none = nil
-  local ok = done and got_err == nil and vim.deep_equal(got, input) and _G.captured_masked == nil
-  if not ok then
-    failures = failures + 1
-    print("FAIL no formatter returns the input untouched: " .. vim.inspect({ got_err, got, _G.captured_masked }))
-  else
-    print("ok   no formatter returns the input untouched")
-  end
-  vim.api.nvim_buf_delete(buf, { force = true })
+  local err, out = run_format(input, { ft = "gitconfig", none = true })
+  eq("no formatter returns input untouched", { err, out, _G.captured_masked }, { nil, input, nil })
+
+  local err2 = run_format({ "[d]", "k = {{ .x }}" }, {
+    ft = "toml",
+    reject = function()
+      return true
+    end,
+  })
+  eq("both passes rejected reports an error", err2 ~= nil, true)
 end
 
--- both passes failing still surfaces the error rather than silently mangling
-do
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.b[buf].chezmoi_target_ft = "toml"
-  _G.conform_reject = function()
-    return true
-  end
-  local got_err, done
-  format.formatter.format(nil, { buf = buf }, { "[d]", "k = {{ .x }}" }, function(err)
-    got_err, done = err, true
-  end)
-  vim.wait(5000, function()
-    return done
-  end)
-  _G.conform_reject = nil
-  if not got_err then
-    failures = failures + 1
-    print("FAIL both passes rejected still reports an error")
-  else
-    print("ok   both passes rejected still reports an error")
-  end
-end
-
--- 10. an action whose closing }} sits inside a quoted string: the scan must skip
--- the inner }} rather than cutting the span short. chezmoi's own merge config
--- emits exactly this shape, quoting a template that renders another template.
-run_case("nested quoted braces", "toml", {
-  "[merge]",
-  'args = ["-d", "{{ "{{ .Destination }}" }}", "{{ "{{ .Source }}" }}"]',
-}, {
+fmt_case("nested quoted braces", "toml", {
   "[merge]",
   'args = ["-d", "{{ "{{ .Destination }}" }}", "{{ "{{ .Source }}" }}"]',
 })
+fmt_case("unterminated trailing action", "toml", { "[d]", "k = {{ .a }} {{ .b" })
+fmt_case("gotmpl target passes through", "gotmpl", { "{{- if .x }}", "whatever   spacing", "{{- end }}" })
 
--- 11. a half-typed action (no closing }}) on a line that has another complete
--- one: masking must consume to end of line instead of erroring. This is the
--- state of every line mid-keystroke, so it has to degrade quietly.
-run_case("unterminated trailing action", "toml", {
-  "[d]",
-  "k = {{ .a }} {{ .b",
-}, {
-  "[d]",
-  "k = {{ .a }} {{ .b",
-})
+local function map_lines(fn)
+  return function(masked)
+    return vim.tbl_map(fn, masked)
+  end
+end
 
--- 12. a template with no resolvable target language is passed through untouched
--- rather than formatted as itself
-run_case("gotmpl target passes through", "gotmpl", {
-  "{{- if .x }}",
-  "whatever   spacing",
-  "{{- end }}",
-}, {
-  "{{- if .x }}",
-  "whatever   spacing",
-  "{{- end }}",
-})
-
--- 13. a formatter that prefers single quotes (StyLua, prettier singleQuote)
--- requotes the masked value; the action must come back, not 'CHEZMOI_TMPL_…'
-_G.conform_transform = function(masked)
-  return vim.tbl_map(function(l)
+fmt_case("requoted token restored", "lua", { "local host = {{ .hostname | quote }}" }, nil, {
+  transform = map_lines(function(l)
     return (l:gsub('"', "'"))
-  end, masked)
-end
-run_case("requoted token restored", "lua", {
-  "local host = {{ .hostname | quote }}",
-}, {
-  "local host = {{ .hostname | quote }}",
+  end),
 })
-
--- 14. a formatter that drops the mask's quotes entirely: the fine pass cannot
--- tell its token from content, so it falls back to the coarse pass
-_G.conform_transform = function(masked)
-  return vim.tbl_map(function(l)
+fmt_case("unquoted token falls back to coarse", "lua", { "local host = {{ .hostname | quote }}" }, nil, {
+  transform = map_lines(function(l)
     return (l:gsub('"', ""))
-  end, masked)
-end
-run_case("unquoted token falls back to coarse", "lua", {
-  "local host = {{ .hostname | quote }}",
-}, {
-  "local host = {{ .hostname | quote }}",
+  end),
 })
-
--- 15. interior lines of a multi-line action are part of the action (here a raw
--- string), so the formatter's indent must not reach them
-_G.conform_transform = function(masked)
-  return vim.tbl_map(function(l)
-    return "  " .. l
-  end, masked)
-end
-run_case("multi-line span interior verbatim", "sh", {
-  "{{- $x := `a",
-  "b` }}",
-  "echo hi",
-}, {
+fmt_case("multi-line span interior verbatim", "sh", { "{{- $x := `a", "b` }}", "echo hi" }, {
   "  {{- $x := `a",
   "b` }}",
   "  echo hi",
-})
-_G.conform_transform = nil
-
--- 16. a token followed by digits: 1_1 must not swallow them as 1_12
-run_case("token followed by digits", "toml", {
-  "[d]",
-  'k = "v{{ .n }}2"',
 }, {
-  "[d]",
-  'k = "v{{ .n }}2"',
+  transform = map_lines(function(l)
+    return "  " .. l
+  end),
 })
+fmt_case("token followed by digits", "toml", { "[d]", 'k = "v{{ .n }}2"' })
 
--- 17. a formatter that deletes placeholder lines in both passes: an error, never
--- output with the template actions missing
 do
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.b[buf].chezmoi_target_ft = "sh"
-  _G.conform_transform = function(masked)
-    return vim.tbl_filter(function(l)
-      return not l:find("CHEZMOI_TMPL_", 1, true)
-    end, masked)
-  end
-  local got_err, got_out, done
-  format.formatter.format(nil, { buf = buf }, { "{{- if .x }}", "echo hi", "{{- end }}" }, function(err, out)
-    got_err, got_out, done = err, out, true
-  end)
-  vim.wait(5000, function()
-    return done
-  end)
-  _G.conform_transform = nil
-  if got_err and not got_out then
-    print("ok   dropped placeholders report an error")
-  else
-    failures = failures + 1
-    print("FAIL dropped placeholders report an error: " .. vim.inspect(got_out))
-  end
+  local err, out = run_format({ "{{- if .x }}", "echo hi", "{{- end }}" }, {
+    ft = "sh",
+    transform = function(masked)
+      return vim.tbl_filter(function(l)
+        return not l:find("CHEZMOI_TMPL_", 1, true)
+      end, masked)
+    end,
+  })
+  eq("dropped placeholders report an error", err ~= nil and out == nil, true)
 end
 
--- Pure-function cases -------------------------------------------------------
+-- ==== Pure-function & pre-activation tests ============================
 
-local function eq(name, got, want)
-  if not vim.deep_equal(got, want) then
-    failures = failures + 1
-    print(("FAIL %s\n  want: %s\n  got:  %s"):format(name, vim.inspect(want), vim.inspect(got)))
-  else
-    print("ok   " .. name)
-  end
-end
-
--- bootstrap (still pre-activation here): most of a chezmoi source dir is plain
--- files, not templates, so activation cannot key off *.tmpl alone — a `*`
--- BufReadPre carries source-dir membership.
+-- Bootstrap watches `*` for plain managed files alongside `*.tmpl`.
 do
-  local pats = {}
+  local pats, star_cb = {}, nil
   for _, a in ipairs(vim.api.nvim_get_autocmds({ event = "BufReadPre", group = "chezmoi-template.bootstrap" })) do
     pats[a.pattern] = true
-  end
-  eq("bootstrap watches every buffer for managed files", pats["*"], true)
-  eq("bootstrap still watches templates by name", pats["*.tmpl"], true)
-
-  -- and the trigger itself: every buffer is seen, only managed ones activate
-  local cb
-  for _, a in ipairs(vim.api.nvim_get_autocmds({ event = "BufReadPre", group = "chezmoi-template.bootstrap" })) do
     if a.pattern == "*" then
-      cb = a.callback
+      star_cb = a.callback
     end
   end
+  eq("bootstrap watches * and *.tmpl", { pats["*"], pats["*.tmpl"] }, { true, true })
   local ct0 = require("chezmoi-template")
-  cb({ file = "/definitely/not/a/chezmoi/source/foo.lua", buf = 0 })
-  eq("managed-file trigger ignores paths outside the source dir", ct0._activated, nil)
-  cb({ file = vim.fs.normalize(vim.fn.getcwd()) .. "/tests/dot_zshrc.tmpl", buf = 0 })
-  eq("managed-file trigger activates on a managed file", ct0._activated, true)
-
-  -- put the bootstrap triggers back: activating deleted their augroup, and the
-  -- rest of the file expects the plugin to still be waiting for a template
-  ct0._activated = nil
-  ct0._registered = false
+  star_cb({ file = "/definitely/not/a/chezmoi/source/foo.lua", buf = 0 })
+  eq("managed-file trigger ignores paths outside source dir", ct0._activated, nil)
+  star_cb({ file = vim.fs.normalize(vim.fn.getcwd()) .. "/tests/dot_zshrc.tmpl", buf = 0 })
+  eq("managed-file trigger activates on managed file", ct0._activated, true)
+  ct0._activated, ct0._registered = nil, false
   ct0._register()
 end
 
--- json targets are formatted as jsonc so the // comment placeholders parse; the
--- scratch buffer is renamed accordingly even when the target is plain .json
+-- Scratch buffer naming, compound json.jsonc ft, collision cleanup, unseeded ft.
 do
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(buf, vim.fs.normalize(vim.fn.tempname()) .. "/settings.json.tmpl")
-  vim.b[buf].chezmoi_target_ft = "json"
-  _G.captured_name = nil
-  local done
-  format.formatter.format(nil, { buf = buf }, { "{", "{{- if .x }}", '  "a": 1', "{{- end }}", "}" }, function()
-    done = true
-  end)
-  vim.wait(5000, function()
-    return done
-  end)
+  local tmp = vim.fs.normalize(vim.fn.tempname())
+  run_format(
+    { "{", "{{- if .x }}", '  "a": 1', "{{- end }}", "}" },
+    { ft = "json", name = tmp .. "/settings.json.tmpl" }
+  )
   eq("json scratch renamed to .jsonc", (_G.captured_name or ""):match("%.jsonc$") ~= nil, true)
-end
-
--- a json target whose deployed name carries no .json suffix at all (.prettierrc,
--- .eslintrc) still has to reach the jsonc formatter, so the extension is appended
-do
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(buf, vim.fs.normalize(vim.fn.tempname()) .. "/dot_prettierrc.tmpl")
-  vim.b[buf].chezmoi_target_ft = "json"
-  _G.captured_name = nil
-  local done
-  format.formatter.format(nil, { buf = buf }, { "{", "{{- if .x }}", '  "a": 1', "{{- end }}", "}" }, function()
-    done = true
-  end)
-  vim.wait(5000, function()
-    return done
-  end)
+  run_format(
+    { "{", "{{- if .x }}", '  "a": 1', "{{- end }}", "}" },
+    { ft = "json", name = tmp .. "/dot_prettierrc.tmpl" }
+  )
   eq("suffixless json target gains .jsonc", (_G.captured_name or ""):match("prettierrc%.jsonc$") ~= nil, true)
-end
-
--- the json scratch keeps json in its compound filetype, so conform still finds
--- a formatter configured for json alone
-eq("json scratch filetype is json.jsonc", _G.captured_ft, "json.jsonc")
-
--- encryption suffixes are stripped before .tmpl, so the scratch carries the
--- deployed extension filename-driven formatters key on
-do
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(buf, vim.fs.normalize(vim.fn.tempname()) .. "/config.yaml.tmpl.age")
-  vim.b[buf].chezmoi_target_ft = "yaml"
-  _G.captured_name = nil
-  local done
-  format.formatter.format(nil, { buf = buf }, { "a: 1" }, function()
-    done = true
-  end)
-  vim.wait(5000, function()
-    return done
-  end)
+  eq("json scratch filetype is json.jsonc", _G.captured_ft, "json.jsonc")
+  run_format({ "a: 1" }, { ft = "yaml", name = tmp .. "/config.yaml.tmpl.age" })
   eq("scratch strips .age before .tmpl", vim.fs.normalize(_G.captured_name or ""):match("/config%.yaml$") ~= nil, true)
-end
 
--- a second format while the first scratch still holds the name fails cleanly
--- instead of raising E95 and leaking the scratch buffer
-do
-  local dir = vim.fs.normalize(vim.fn.tempname())
-  local holder = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(holder, dir .. "/dot_busy")
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(buf, dir .. "/dot_busy.tmpl")
-  vim.b[buf].chezmoi_target_ft = "sh"
+  local holder = make_buf(tmp .. "/dot_busy")
   local nbufs = #vim.api.nvim_list_bufs()
-  local got_err, done
-  format.formatter.format(nil, { buf = buf }, { "echo hi" }, function(err)
-    got_err, done = err, true
-  end)
-  vim.wait(5000, function()
-    return done
-  end)
-  eq("scratch name collision reports an error", got_err ~= nil, true)
-  eq("scratch name collision leaks no buffer", #vim.api.nvim_list_bufs(), nbufs)
+  local err = run_format({ "echo hi" }, { ft = "sh", name = tmp .. "/dot_busy.tmpl" })
+  eq(
+    "scratch name collision reports error and leaks no buffer",
+    { err ~= nil, #vim.api.nvim_list_bufs() },
+    { true, nbufs }
+  )
   vim.api.nvim_buf_delete(holder, { force = true })
-  vim.api.nvim_buf_delete(buf, { force = true })
+
+  run_format({ "{{- if .x }}", "echo hi", "{{- end }}" }, { name = "/tmp/chezmoi-src/dot_profile.tmpl" })
+  local masked = false
+  for _, l in ipairs(_G.captured_masked or {}) do
+    masked = masked or l:match("^#%s*CHEZMOI_TMPL_") ~= nil
+  end
+  eq("format resolves ft from name when unseeded", masked, true)
 end
 
-local diagnostics = require("chezmoi-template.diagnostics")
+-- diagnostics.parse
 eq(
   "diagnostics parse line:col",
   diagnostics.parse('chezmoi: template: default:12:3: executing "default" at <.foo>: map has no entry for key "foo"'),
@@ -518,84 +390,49 @@ eq(
 )
 eq("diagnostics parse positionless", diagnostics.parse("chezmoi: some other failure").lnum, 0)
 
-local blink = require("chezmoi-template.blink")
-
--- context-aware completions. No gotmpl parser in this env, so ts_where() returns
--- nil and the in_action() line regex drives in/out; after_dot() drives
--- field-vs-command. Probe positional narrowing with the static `includeTemplate`
--- function (data_items is empty here — fake `chezmoi data` isn't wired up yet).
+-- blink completions, masking, flattening, cache copy safety
 do
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_set_current_buf(buf)
-  vim.bo[buf].filetype = "gotmpl"
+  local buf = make_buf(nil, { ft = "gotmpl", current = true })
   local src = blink.new()
-
-  local function scan(line, col)
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { line })
-    vim.api.nvim_win_set_cursor(0, { 1, col })
+  local function scan(lines, row, col)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    vim.api.nvim_win_set_cursor(0, { row, col })
     local items
     src:get_completions(nil, function(res)
       items = res.items
     end)
-    local has_if_snippet, has_fn, has_snippet = false, false, false
+    local has_if, has_fn, any_snip = false, false, false
     for _, it in ipairs(items) do
       if it.insertTextFormat == 2 then
-        has_snippet = true
-      end
-      if it.label == "if" and it.insertTextFormat == 2 and it.insertText:find("{{- end }}", 1, true) then
-        has_if_snippet = true
+        any_snip = true
+        if it.label == "if" and it.insertText:find("{{- end }}", 1, true) then
+          has_if = true
+        end
       end
       if it.label == "includeTemplate" then
         has_fn = true
       end
     end
-    return { snippet = has_if_snippet, fn = has_fn, any_snippet = has_snippet }
+    return { items = items, snippet = has_if, fn = has_fn, any_snippet = any_snip }
   end
 
-  -- outside any action: block snippets, no functions
-  eq("blink outside {{ }} offers block snippets", scan("", 0).snippet, true)
-
-  -- command position (no leading dot): functions offered, no snippets
-  local cmd = scan("{{ inclu }}", 8)
+  eq("blink outside {{ }} offers block snippets", scan({ "" }, 1, 0).snippet, true)
+  local cmd = scan({ "{{ inclu }}" }, 1, 8)
   eq("blink command position offers functions, no snippets", { cmd.fn, cmd.any_snippet }, { true, false })
-
-  -- field position (after a dot): data keys only — functions absent, no snippets
-  local field = scan("{{ .che }}", 7)
+  local field = scan({ "{{ .che }}" }, 1, 7)
   eq("blink field position offers no functions/snippets", { field.fn, field.any_snippet }, { false, false })
 
-  -- treesitter-only cases (skipped in CI where the gotmpl parser is absent):
-  -- multiline actions the line regex can't see, and string-literal suppression.
-  local ok_parser, parser = pcall(vim.treesitter.get_parser, buf, "gotmpl")
-  if ok_parser and parser then
-    -- action spans two lines; cursor is on line 2 after `.che`. The single-line
-    -- regex would read this as outside an action (block snippets); treesitter
-    -- correctly sees field position.
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "{{", ".che", "}}" })
-    vim.api.nvim_win_set_cursor(0, { 2, 4 })
-    local ml
-    src:get_completions(nil, function(res)
-      ml = res.items
-    end)
-    local ml_fn, ml_snip = false, false
-    for _, it in ipairs(ml) do
-      if it.label == "includeTemplate" then
-        ml_fn = true
-      end
-      if it.insertTextFormat == 2 then
-        ml_snip = true
-      end
-    end
-    eq("blink multiline action is field position", { ml_fn, ml_snip }, { false, false })
-
-    -- cursor inside a string literal: no completions dumped
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { '{{ template "na" }}' })
-    vim.api.nvim_win_set_cursor(0, { 1, 14 })
-    local instr
-    src:get_completions(nil, function(res)
-      instr = res.items
-    end)
-    eq("blink suppresses completion inside string literals", #instr, 0)
+  local ok_p, parser = pcall(vim.treesitter.get_parser, buf, "gotmpl")
+  if ok_p and parser then
+    local ml = scan({ "{{", ".che", "}}" }, 2, 4)
+    eq("blink multiline action is field position", { ml.fn, ml.any_snippet }, { false, false })
+    eq("blink suppresses completion inside string literals", #scan({ '{{ template "na" }}' }, 1, 14).items, 0)
   end
+
+  local first = scan({ "" }, 1, 0).items
+  first[1].score_offset = 99
+  eq("blink items are copies of the cache", scan({ "" }, 1, 0).items[1].score_offset, nil)
+  vim.api.nvim_buf_delete(buf, { force = true })
 end
 
 eq("blink mask secretish keys", {
@@ -604,7 +441,6 @@ eq("blink mask secretish keys", {
   blink.masked(".chezmoi.hostname"),
   blink.masked(".work.api_url"),
 }, { true, false, false, true })
-
 eq("blink flatten", blink.flatten({ chezmoi = { hostname = "k", os = "darwin" }, roles = { "base" } }), {
   { path = ".chezmoi.hostname", value = "k" },
   { path = ".chezmoi.os", value = "darwin" },
@@ -617,104 +453,45 @@ eq("blink flatten sorts across nested maps", blink.flatten({ b = { z = 1, a = 2 
   { path = ".c", value = 4 },
 })
 
--- blink mutates the items it receives; the cache must not see that
-do
-  local src = blink.new()
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_set_current_buf(buf)
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "" })
-  local first, second
-  src:get_completions(nil, function(res)
-    first = res.items
-  end)
-  first[1].score_offset = 99
-  src:get_completions(nil, function(res)
-    second = res.items
-  end)
-  eq("blink items are copies of the cache", second[1].score_offset, nil)
-end
-
-local resolve = require("chezmoi-template.resolve")
-eq("resolve_path attributes", resolve.resolve_path("private_dot_zshrc.tmpl"), ".zshrc")
-eq(
-  "resolve_path nested + encrypted",
-  resolve.resolve_path("/src/exact_dot_config/encrypted_private_secrets.json.age"),
-  "/src/.config/secrets.json"
-)
-eq("resolve_path relative stays relative", resolve.resolve_path("dot_config/foo.toml.tmpl"), ".config/foo.toml")
--- A drive-letter root is preserved as a prefix, not attribute-stripped. This
--- runs on every OS: "C:/" survives vim.fs.normalize unchanged, and `^%a:/`
--- can't match a normal Unix path, so the branch needs no has("win32") gate.
-eq("resolve_path drive-letter root", resolve.resolve_path("C:/src/private_dot_zshrc.tmpl"), "C:/src/.zshrc")
--- Backslash normalization and UNC-root preservation depend on vim.fs.normalize's
--- Windows behavior (converts `\`→`/`, keeps `//server/share`); off-Windows it
--- neither converts backslashes nor keeps `//`. Verified on the Windows CI leg.
+-- resolve_path attribute stripping
+local resolve_cases = {
+  { "attributes", "private_dot_zshrc.tmpl", ".zshrc" },
+  { "nested + encrypted", "/src/exact_dot_config/encrypted_private_secrets.json.age", "/src/.config/secrets.json" },
+  { "relative stays relative", "dot_config/foo.toml.tmpl", ".config/foo.toml" },
+  { "drive-letter root", "C:/src/private_dot_zshrc.tmpl", "C:/src/.zshrc" },
+  { "script once+after", ".chezmoiscripts/run_once_after_installer.sh.tmpl", ".chezmoiscripts/installer.sh" },
+  { "script onchange+before", "run_onchange_before_setup.sh", "setup.sh" },
+  { "script bare before", "run_before_init.sh", "init.sh" },
+  { "before_ not attr on plain files", "before_notes.txt", "before_notes.txt" },
+  { "external_ dir", "external_dot_oh-my-zsh/plugins.zsh", ".oh-my-zsh/plugins.zsh" },
+  { ".literal stops suffix parsing", "dot_config.tmpl.literal", ".config.tmpl" },
+  { "symlink_", "symlink_dot_foo", ".foo" },
+  { "create_", "create_dot_bar", ".bar" },
+  { "modify_", "modify_dot_baz.tmpl", ".baz" },
+  { "remove_", "remove_dot_qux", ".qux" },
+  { "literal_ keeps rest verbatim", "literal_dot_quux", "dot_quux" },
+  { "prefix before literal_ strips", "private_literal_dot_q", "dot_q" },
+}
 if vim.fn.has("win32") == 1 then
-  eq("resolve_path backslashes normalize", resolve.resolve_path("C:\\src\\dot_zshrc.tmpl"), "C:/src/.zshrc")
-  eq(
-    "resolve_path UNC root preserved",
-    resolve.resolve_path("\\\\server\\share\\dot_config\\foo.toml.tmpl"),
-    "//server/share/.config/foo.toml"
-  )
+  resolve_cases[#resolve_cases + 1] = { "backslashes normalize", "C:\\src\\dot_zshrc.tmpl", "C:/src/.zshrc" }
+  resolve_cases[#resolve_cases + 1] =
+    { "UNC root preserved", "\\\\server\\share\\dot_config\\foo.toml.tmpl", "//server/share/.config/foo.toml" }
 end
--- scripts: run_[once_|onchange_][before_|after_]name — before_/after_ strip
--- only after a run_ prefix, never on regular files
-eq(
-  "resolve_path script once+after",
-  resolve.resolve_path(".chezmoiscripts/run_once_after_installer.sh.tmpl"),
-  ".chezmoiscripts/installer.sh"
-)
-eq("resolve_path script onchange+before", resolve.resolve_path("run_onchange_before_setup.sh"), "setup.sh")
-eq("resolve_path script bare before", resolve.resolve_path("run_before_init.sh"), "init.sh")
-eq("resolve_path before_ not an attr on plain files", resolve.resolve_path("before_notes.txt"), "before_notes.txt")
-eq("resolve_path external_ dir", resolve.resolve_path("external_dot_oh-my-zsh/plugins.zsh"), ".oh-my-zsh/plugins.zsh")
-eq("resolve_path .literal stops suffix parsing", resolve.resolve_path("dot_config.tmpl.literal"), ".config.tmpl")
-eq("resolve_path symlink_", resolve.resolve_path("symlink_dot_foo"), ".foo")
-eq("resolve_path create_", resolve.resolve_path("create_dot_bar"), ".bar")
-eq("resolve_path modify_", resolve.resolve_path("modify_dot_baz.tmpl"), ".baz")
-eq("resolve_path remove_", resolve.resolve_path("remove_dot_qux"), ".qux")
--- literal_ ends attribute parsing: dot_ stays literal (matches real chezmoi)
-eq("resolve_path literal_ keeps rest verbatim", resolve.resolve_path("literal_dot_quux"), "dot_quux")
-eq("resolve_path prefix before literal_ still strips", resolve.resolve_path("private_literal_dot_q"), "dot_q")
+for _, c in ipairs(resolve_cases) do
+  eq("resolve_path " .. c[1], resolve.resolve_path(c[2]), c[3])
+end
 eq("invalidate clears without error", pcall(resolve.invalidate), true)
 
--- formatter resolves target ft from the buffer name when unseeded (BufNewFile)
-do
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(buf, "/tmp/chezmoi-src/dot_profile.tmpl") -- -> .profile -> sh
-  local done
-  format.formatter.format(nil, { buf = buf }, { "{{- if .x }}", "echo hi", "{{- end }}" }, function()
-    done = true
-  end)
-  vim.wait(5000, function()
-    return done
-  end)
-  local masked = false
-  for _, l in ipairs(_G.captured_masked or {}) do
-    if l:match("^#%s*CHEZMOI_TMPL_") then
-      masked = true
-    end
-  end
-  eq("format resolves ft from name when unseeded", masked, true)
-end
-
 -- ==== CLI-stubbed integration tests ===================================
--- Fake `chezmoi` at the vim.system boundary: canned replies per subcommand.
--- Everything below exercises real plugin behavior (autocmds, user commands,
--- buffers) without the chezmoi binary.
 
-local SRC = vim.fs.normalize(vim.fn.getcwd()) .. "/tests" -- source_dir configured in minimal_init
+local CWD = vim.fs.normalize(vim.fn.getcwd())
+local SRC = CWD .. "/tests" -- source_dir configured in minimal_init
 
--- buffer name normalized to forward slashes: nvim_buf_get_name may return
--- backslashes on Windows, but SRC and every resolve.lua path use "/"
 local function bufname(buf)
   return vim.fs.normalize(vim.api.nvim_buf_get_name(buf or 0))
 end
 
-local fake = {} -- subcommand -> canned vim.system result
-local spawns = {} -- subcommand -> call count
-local sent = {} -- subcommand -> full cmd array of the last spawn (for flag asserts)
-local stdin = {} -- subcommand -> stdin of the last spawn
+local fake, spawns, sent, stdin = {}, {}, {}, {}
 local real_system = vim.system
 ---@diagnostic disable-next-line: duplicate-set-field
 vim.system = function(cmd, opts, cb)
@@ -726,9 +503,8 @@ vim.system = function(cmd, opts, cb)
   sent[key] = cmd
   stdin[key] = opts and opts.stdin
   local ret = vim.deepcopy(fake[key] or { code = 1, stdout = "", stderr = "no fake for " .. key })
-  -- a canned reply can take its time, for the paths that react to a slow spawn
   if ret.delay_ms then
-    (vim.uv or vim.loop).sleep(ret.delay_ms)
+    uv.sleep(ret.delay_ms)
     ret.delay_ms = nil
   end
   if cb then
@@ -742,6 +518,31 @@ vim.system = function(cmd, opts, cb)
 end
 resolve.has_chezmoi = function()
   return true
+end
+
+local function with_fake(overrides, fn)
+  local prev = {}
+  for k, v in pairs(overrides) do
+    prev[k] = fake[k] == nil and vim.NIL or fake[k]
+    if v == vim.NIL then
+      fake[k] = nil
+    else
+      fake[k] = v
+    end
+  end
+  resolve.invalidate()
+  local ok, err = pcall(fn)
+  for k, v in pairs(prev) do
+    if v == vim.NIL then
+      fake[k] = nil
+    else
+      fake[k] = v
+    end
+  end
+  resolve.invalidate()
+  if not ok then
+    error(err, 0)
+  end
 end
 
 local notes = {}
@@ -763,16 +564,21 @@ local function clear_notes()
   end
 end
 
--- resolve: target-path spawn is trimmed and cached
+local function preview_dest()
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b):match("^chezmoi%-preview://") then
+      return b
+    end
+  end
+end
+
+-- resolve: target_path caching and source-state filtering
 fake["target-path"] = { code = 0, stdout = SRC .. "/.zshrc\n" }
 eq("target_path trims stdout", resolve.target_path(SRC .. "/dot_zshrc.tmpl"), SRC .. "/.zshrc")
 local tp_spawns = spawns["target-path"]
 resolve.target_path(SRC .. "/dot_zshrc.tmpl")
 eq("target_path cached (no respawn)", spawns["target-path"], tp_spawns)
 
--- resolve: chezmoi's own source state has no target. `chezmoi target-path`
--- answers for these anyway (exit 0, $HOME/<name>), and feeding that to
--- `chezmoi apply` fails with "not managed" — so never ask.
 for _, special in ipairs({
   "/.chezmoi.toml.tmpl",
   "/.chezmoiignore.tmpl",
@@ -785,36 +591,29 @@ for _, special in ipairs({
   eq("target_path nil for " .. special, resolve.target_path(SRC .. special), nil)
 end
 eq("target_path never spawned for source state", spawns["target-path"], tp_spawns)
-eq("target_path outside source dir still resolves", resolve.target_path(SRC .. "/dot_zshrc.tmpl"), SRC .. "/.zshrc")
+eq("target_path cached entry still resolves", resolve.target_path(SRC .. "/dot_zshrc.tmpl"), SRC .. "/.zshrc")
 
--- resolve: target_path never blocks on `chezmoi managed`; deployed_target
--- verifies membership in `chezmoi managed` asynchronously so undeployed source
--- files (source-root README.md, LICENSE) resolve to nil without blocking the
--- editor. A miss on a warm cache refetches once so newly added files resolve.
-do
+-- resolve: async deployed_target, coalescing, invalidation, cd safety, source_set
+with_fake({
+  managed = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" },
+  ["target-path"] = { code = 0, stdout = SRC .. "/.zshrc2\n" },
+}, function()
   local function await_deployed(path)
     local done, got = false, "unset"
     resolve.deployed_target(path, function(t)
-      got = t
-      done = true
+      got, done = t, true
     end)
-    vim.wait(1000, function()
+    wait_for(function()
       return done
     end)
     return got
   end
 
-  fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" }
-  resolve.invalidate()
   local m0 = spawns["managed"] or 0
-  local t0 = spawns["target-path"]
-  -- target_path itself does not touch `chezmoi managed`
-  fake["target-path"] = { code = 0, stdout = SRC .. "/.zshrc2\n" }
   eq("target_path resolves without spawning managed", resolve.target_path(SRC .. "/dot_zshrc2.tmpl"), SRC .. "/.zshrc2")
   eq("target_path spawns no managed", spawns["managed"] or 0, m0)
 
-  -- cold cache: one async managed spawn classifies an undeployed file
-  t0 = spawns["target-path"]
+  local t0 = spawns["target-path"]
   eq("deployed_target nil for undeployed source file", await_deployed(SRC .. "/README.md"), nil)
   eq("cold undeployed miss spawns managed once", spawns["managed"], m0 + 1)
   eq("managed passes --refresh-externals=never", vim.tbl_contains(sent["managed"], "--refresh-externals=never"), true)
@@ -822,7 +621,6 @@ do
   eq("undeployed verdict cached (no respawn)", await_deployed(SRC .. "/README.md"), nil)
   eq("undeployed cache hits without respawn", spawns["managed"], m0 + 1)
 
-  -- listed file resolves from the warm cache without respawning managed
   eq("listed source file resolves", await_deployed(SRC .. "/dot_zshrc2.tmpl"), SRC .. "/.zshrc2")
   eq("warm hit spawns no managed", spawns["managed"], m0 + 1)
 
@@ -833,25 +631,25 @@ do
   eq("warm miss refetches and resolves newly added file", await_deployed(SRC .. "/dot_added.tmpl"), SRC .. "/.added")
   eq("warm miss refetched once", spawns["managed"], m1 + 1)
 
-  -- concurrent callers coalesce onto one in-flight managed spawn
+  -- concurrent callers coalesce onto one in-flight spawn
   resolve.invalidate()
-  local m2 = spawns["managed"]
-  local r1, r2, d1, d2 = nil, nil, false, false
+  local m2, r1, r2, d1, d2 = spawns["managed"], nil, nil, false, false
   resolve.deployed_target(SRC .. "/dot_zshrc2.tmpl", function(t)
     r1, d1 = t, true
   end)
   resolve.deployed_target(SRC .. "/dot_added.tmpl", function(t)
     r2, d2 = t, true
   end)
-  vim.wait(1000, function()
+  wait_for(function()
     return d1 and d2
   end)
-  eq("concurrent deployed_target coalesces to one spawn", spawns["managed"], m2 + 1)
-  eq("coalesced first caller resolves", r1, SRC .. "/.zshrc2")
-  eq("coalesced second caller resolves", r2, SRC .. "/.added")
+  eq(
+    "concurrent deployed_target coalesces to one spawn",
+    { spawns["managed"], r1, r2 },
+    { m2 + 1, SRC .. "/.zshrc2", SRC .. "/.added" }
+  )
 
-  -- invalidate() while a fetch is in flight re-dispatches pending waiters on
-  -- the current generation so the original caller sees the fresh listing
+  -- invalidate() mid-flight re-dispatches pending waiters on the current generation
   resolve.invalidate()
   fake["managed"] = { code = 0, stdout = "" }
   local stale_got, stale_done = "unset", false
@@ -860,13 +658,12 @@ do
   end)
   resolve.invalidate()
   fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" }
-  vim.wait(1000, function()
+  wait_for(function()
     return stale_done
   end)
   eq("in-flight invalidation resolves original waiter on current gen", stale_got, SRC .. "/.zshrc2")
 
-  -- a caller joining an in-flight listing that misses gets one refetch instead
-  -- of caching an undeployed verdict from a listing started before its request
+  -- a joiner missing an earlier listing refetches once; concurrent misses coalesce
   resolve.invalidate()
   fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" }
   local j1, j2, jd1, jd2 = nil, nil, false, false
@@ -877,42 +674,27 @@ do
     j2, jd2 = t, true
   end)
   fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" .. SRC .. "/dot_added.tmpl\n" }
-  vim.wait(1000, function()
+  wait_for(function()
     return jd1 and jd2
   end)
-  eq("initiator resolves from initial listing", j1, SRC .. "/.zshrc2")
-  eq("joiner missing initial listing refetches and resolves", j2, SRC .. "/.added")
+  eq("joiner missing initial listing refetches and resolves", { j1, j2 }, { SRC .. "/.zshrc2", SRC .. "/.added" })
 
-  -- concurrent misses coalesce onto one retry instead of N serial spawns
   resolve.invalidate()
   fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" }
-  local m_batch = spawns["managed"]
-  local bdone = 0
+  local m_batch, bdone = spawns["managed"], 0
   for i = 1, 5 do
     resolve.deployed_target(SRC .. "/ignored_" .. i .. ".txt", function()
       bdone = bdone + 1
     end)
   end
-  vim.wait(1000, function()
+  wait_for(function()
     return bdone == 5
   end)
   eq("5 concurrent cold misses spawn at most 2 listings", spawns["managed"] - m_batch <= 2, true)
 
-  -- strict mode returns nil when managed listing fails
+  -- a throwing waiter does not drop sibling waiters
   resolve.invalidate()
-  fake["managed"] = { code = 1, stdout = "", stderr = "duplicate entry" }
-  local s_got, s_done = "unset", false
-  resolve.deployed_target(SRC .. "/dot_zshrc2.tmpl", function(t)
-    s_got, s_done = t, true
-  end, { strict = true })
-  vim.wait(1000, function()
-    return s_done
-  end)
-  eq("strict deployed_target yields nil on managed failure", s_got, nil)
   fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" .. SRC .. "/dot_added.tmpl\n" }
-
-  -- a throwing waiter does not drop later waiters sharing the same listing
-  resolve.invalidate()
   local w_got, w_done = nil, false
   clear_notes()
   resolve.deployed_target(SRC .. "/dot_zshrc2.tmpl", function()
@@ -921,15 +703,13 @@ do
   resolve.deployed_target(SRC .. "/dot_added.tmpl", function(t)
     w_got, w_done = t, true
   end)
-  vim.wait(1000, function()
+  wait_for(function()
     return w_done and has_note("waiter boom")
   end)
-  eq("waiter error does not drop sibling waiter", w_got, SRC .. "/.added")
-  eq("waiter error is reported", has_note("waiter boom"), true)
+  eq("waiter error isolated from sibling waiter", { w_got, has_note("waiter boom") }, { SRC .. "/.added", true })
 
-  -- a relative path captured at request time survives a mid-flight :cd
+  -- relative path captured at request time survives mid-flight :cd
   resolve.invalidate()
-  local saved_cwd = vim.fn.getcwd()
   vim.cmd("cd " .. vim.fn.fnameescape(SRC))
   local cd_got, cd_done = nil, false
   fake["managed"] = { code = 0, stdout = SRC .. "/dot_cdcheck.tmpl\n" }
@@ -937,41 +717,40 @@ do
   resolve.deployed_target("dot_cdcheck.tmpl", function(t)
     cd_got, cd_done = t, true
   end)
-  vim.cmd("cd " .. vim.fn.fnameescape(saved_cwd))
-  vim.wait(1000, function()
+  vim.cmd("cd " .. vim.fn.fnameescape(CWD))
+  wait_for(function()
     return cd_done
   end)
-  eq("relative deployed_target survives mid-flight cd", cd_got, SRC .. "/.cdcheck")
-  eq("target-path received captured absolute path", sent["target-path"][3], SRC .. "/dot_cdcheck.tmpl")
+  eq(
+    "relative deployed_target survives mid-flight cd",
+    { cd_got, sent["target-path"][3] },
+    { SRC .. "/.cdcheck", SRC .. "/dot_cdcheck.tmpl" }
+  )
 
-  -- source state short-circuits without spawning; managed failure falls back
+  -- source state short-circuits; managed failure falls back; sync source_set works
   local m3 = spawns["managed"]
-  eq("deployed_target nil for source state", await_deployed(SRC .. "/.chezmoi.toml.tmpl"), nil)
-  eq("source state skips managed", spawns["managed"], m3)
+  eq(
+    "deployed_target nil for source state",
+    { await_deployed(SRC .. "/.chezmoi.toml.tmpl"), spawns["managed"] },
+    { nil, m3 }
+  )
   resolve.invalidate()
   fake["managed"] = { code = 1, stdout = "", stderr = "unsupported" }
   eq("managed failure falls back to target_path", await_deployed(SRC .. "/dot_zshrc2.tmpl"), SRC .. "/.zshrc2")
-
-  -- sync source_set() still populates and returns the source-absolute set
   resolve.invalidate()
   fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc2.tmpl\n" }
   eq("source_set returns normalized source paths", resolve.source_set()[SRC .. "/dot_zshrc2.tmpl"], true)
+end)
 
-  fake["target-path"] = { code = 0, stdout = SRC .. "/.zshrc\n" }
-end
-
--- resolve: both source-state entry points degrade quietly when chezmoi is
--- unavailable — no source dir means nothing can be classified, and there is no
--- one to ask for warnings
+-- resolve without source dir / without chezmoi / data / managed_set / seed
 do
-  local real_source_dir = resolve.source_dir
+  local real_source_dir, real_has = resolve.source_dir, resolve.has_chezmoi
   resolve.source_dir = function()
     return nil
   end
-  eq("is_source_state false without a source dir", resolve.is_source_state(SRC .. "/.chezmoi.toml.tmpl"), false)
+  eq("is_source_state false without source dir", resolve.is_source_state(SRC .. "/.chezmoi.toml.tmpl"), false)
   resolve.source_dir = real_source_dir
 
-  local real_has = resolve.has_chezmoi
   resolve.has_chezmoi = function()
     return false
   end
@@ -980,38 +759,40 @@ do
     called, got = true, w
   end)
   resolve.has_chezmoi = real_has
-  eq("warnings invokes its callback without chezmoi", called, true)
-  eq("warnings yields nil without chezmoi", got, nil)
+  eq("warnings yields nil without chezmoi", { called, got }, { true, nil })
 end
 
--- resolve: data caching + invalidation + broken json
-fake["data"] = { code = 0, stdout = '{"chezmoi":{"os":"darwin"},"email":"e@x"}' }
-resolve.invalidate()
-eq("data decodes chezmoi data json", resolve.data().chezmoi.os, "darwin")
-fake["data"] = { code = 0, stdout = "not json" }
-eq("data cached across calls", resolve.data().email, "e@x")
-resolve.invalidate()
-eq("data invalid json -> nil", resolve.data(), nil)
+with_fake({ data = { code = 0, stdout = '{"chezmoi":{"os":"darwin"},"email":"e@x"}' } }, function()
+  eq("data decodes json", resolve.data().chezmoi.os, "darwin")
+  fake["data"] = { code = 0, stdout = "not json" }
+  eq("data cached across calls", resolve.data().email, "e@x")
+  resolve.invalidate()
+  eq("data invalid json -> nil", resolve.data(), nil)
+end)
 
--- resolve: managed set + source-dir membership
-fake["managed"] = { code = 0, stdout = "/home/u/.zshrc\n/home/u/.config/foo.toml\n" }
-resolve.invalidate()
-eq("managed_set O(1) lookup", resolve.managed_set()["/home/u/.zshrc"], true)
-eq("is_managed inside source dir", resolve.is_managed(SRC .. "/dot_zshrc.tmpl"), true)
-eq("is_managed outside source dir", resolve.is_managed("/etc/passwd"), false)
+with_fake({ managed = { code = 0, stdout = "/home/u/.zshrc\n/home/u/.config/foo.toml\n" } }, function()
+  eq("managed_set O(1) lookup", resolve.managed_set()["/home/u/.zshrc"], true)
+  eq("is_managed inside/outside source dir", {
+    resolve.is_managed(SRC .. "/dot_zshrc.tmpl"),
+    resolve.is_managed("/etc/passwd"),
+  }, { true, false })
+end)
 
--- resolve: seed + target_ft (filetype.match path and scratch fallback path)
 do
-  local b = vim.api.nvim_create_buf(false, true)
+  local b = make_buf()
   resolve.seed(b, "sh")
   eq("seed records target ft", vim.b[b].chezmoi_target_ft, "sh")
-  resolve.seed(b, "lua") -- bundled parser: lang gets recorded too
+  resolve.seed(b, "lua")
   eq("seed records lang when parser exists", vim.b[b].chezmoi_target_lang, "lua")
-  eq("target_ft via filetype.match", resolve.target_ft("/x/.zshrc"), "zsh")
-  eq("target_ft unknown -> nil", resolve.target_ft("/x/no-ft-here-xyz"), nil)
+  eq(
+    "target_ft match and unknown",
+    { resolve.target_ft("/x/.zshrc"), resolve.target_ft("/x/no-ft-here-xyz") },
+    { "zsh", nil }
+  )
+  vim.api.nvim_buf_delete(b, { force = true })
 end
 
--- icons: wrapped mini.icons resolves chezmoi source names
+-- icons
 package.preload["mini.icons"] = function()
   return {
     get = function(_, name)
@@ -1022,104 +803,91 @@ end
 require("mini.icons")
 local icons = require("chezmoi-template.icons")
 eq("icons.attach wraps mini.icons", icons.attach(), true)
-eq("wrapped mi.get resolves source names", require("mini.icons").get("file", "private_dot_zshrc.tmpl"), ".zshrc")
-eq("wrapped mi.get passes plain names through", require("mini.icons").get("file", "plain.txt"), "plain.txt")
-eq("icons.get resolves chezmoi paths", icons.get("dot_gitconfig.tmpl"), ".gitconfig")
-eq("icons.get non-chezmoi -> nil", icons.get("/x/plain.txt"), nil)
+eq("wrapped mi.get resolves source and passes plain", {
+  require("mini.icons").get("file", "private_dot_zshrc.tmpl"),
+  (require("mini.icons").get("file", "plain.txt")),
+}, { ".zshrc", "plain.txt" })
+eq("icons.get resolves chezmoi and ignores plain", {
+  icons.get("dot_gitconfig.tmpl"),
+  icons.get("/x/plain.txt"),
+}, { ".gitconfig", nil })
 
--- inject.seed_buffer: fallback via attribute stripping, .chezmoiignore special-case
-do
+-- inject.seed_buffer
+with_fake({ ["target-path"] = { code = 1, stdout = "" } }, function()
   local inject = require("chezmoi-template.inject")
-  local prev_target = fake["target-path"]
-  fake["target-path"] = { code = 1, stdout = "" } -- unavailable -> name fallback
-  resolve.invalidate()
   local m0 = spawns["managed"] or 0
-  local b = vim.api.nvim_create_buf(false, true)
+  local b, b2, b3 = make_buf(), make_buf(), make_buf()
   inject.seed_buffer(b, SRC .. "/dot_profile.tmpl")
-  eq("seed_buffer fallback ft from stripped name", vim.b[b].chezmoi_target_ft, "sh")
-  eq("seed_buffer never spawns managed", spawns["managed"] or 0, m0)
-  local b2 = vim.api.nvim_create_buf(false, true)
   inject.seed_buffer(b2, SRC .. "/.chezmoiignore.tmpl")
-  eq("seed_buffer .chezmoiignore -> gitignore", vim.b[b2].chezmoi_target_ft, "gitignore")
-  local b3 = vim.api.nvim_create_buf(false, true)
   inject.seed_buffer(b3, "/outside/dot_x.tmpl")
-  eq("seed_buffer ignores unmanaged files", vim.b[b3].chezmoi_target_ft, nil)
-  fake["target-path"] = prev_target
-end
+  eq("seed_buffer fallback, .chezmoiignore, and unmanaged", {
+    vim.b[b].chezmoi_target_ft,
+    vim.b[b2].chezmoi_target_ft,
+    vim.b[b3].chezmoi_target_ft,
+    spawns["managed"] or 0,
+  }, { "sh", "gitignore", nil, m0 })
+end)
 
--- activate the full plugin (commands, autocmds, encryption, diagnostics)
+-- Activate full plugin for command/autocmd/encryption/picker tests.
 local ct = require("chezmoi-template")
 ct.config.encryption.enabled = true
 ct.config.encryption.exclude = { "skipme" }
 ct.config.notify_on_open = true
 ct.config.redirect = true
+ct.config.preview.debounce = 15
 ct._activate()
 eq("activate is idempotent", ct._activate(), nil)
--- _activate may already have run (FileType gotmpl above) with default config;
--- re-run the config-gated setups so the flags above take effect. Both are
--- idempotent (their augroups clear on setup).
 require("chezmoi-template.commands").setup()
 require("chezmoi-template.encryption").setup()
-
--- FocusGained drops stale caches
 vim.api.nvim_exec_autocmds("FocusGained", {})
 
--- :Chezmoi target notifies the deploy target
+-- :Chezmoi target, :Chezmoi apply, apply-on-save, VimLeavePre, diagnostics
 fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc.tmpl\n" }
+fake["apply"] = { code = 0, stdout = "" }
 resolve.invalidate()
-local tb = vim.api.nvim_create_buf(true, false)
-vim.api.nvim_buf_set_name(tb, SRC .. "/dot_zshrc.tmpl")
-vim.api.nvim_set_current_buf(tb)
+local tb = make_buf(SRC .. "/dot_zshrc.tmpl", { listed = true, ft = "gotmpl", current = true })
+
 clear_notes()
 vim.cmd("Chezmoi target")
-vim.wait(1000, function()
+wait_for(function()
   return has_note(".zshrc")
 end)
 eq("Chezmoi target notifies target path", has_note(".zshrc"), true)
 
--- :Chezmoi apply applies the buffer target and notifies
-fake["apply"] = { code = 0, stdout = "" }
 clear_notes()
 vim.cmd("Chezmoi apply")
-vim.wait(1000, function()
+wait_for(function()
   return has_note("applied")
 end)
 eq("Chezmoi apply notifies applied target", has_note("applied"), true)
 
--- :Chezmoi target / apply on an unmanaged or undeployed buffer warn without applying
 do
-  local ub = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(ub, "/outside/not-chezmoi.txt")
-  vim.api.nvim_set_current_buf(ub)
+  local ub = make_buf("/outside/not-chezmoi.txt", { listed = true, current = true })
   clear_notes()
   vim.cmd("Chezmoi target")
-  eq("Chezmoi target warns on unmanaged buffer", has_note("no chezmoi target"), true)
+  local wt = has_note("no chezmoi target")
   clear_notes()
   vim.cmd("Chezmoi apply")
-  eq("Chezmoi apply warns on unmanaged buffer", has_note("no chezmoi target"), true)
+  eq("Chezmoi target/apply warn on unmanaged buffer", { wt, has_note("no chezmoi target") }, { true, true })
   vim.api.nvim_set_current_buf(tb)
   vim.api.nvim_buf_delete(ub, { force = true })
 end
 
--- apply-on-save + diagnostics on BufWritePost (template error -> diagnostic)
-vim.bo[tb].filetype = "gotmpl"
+-- apply-on-save + diagnostics + cold-cache VimLeavePre drain
 fake["execute-template"] = { code = 1, stderr = "chezmoi: template: default:2:5: boom" }
 clear_notes()
 vim.api.nvim_exec_autocmds("BufWritePost", { buffer = tb })
-vim.wait(1000, function()
+wait_for(function()
   return #vim.diagnostic.get(tb) > 0 and has_note("applied")
 end)
-eq("apply-on-save fires for managed buffers", has_note("applied"), true)
-eq("write surfaces template error as diagnostic", vim.diagnostic.get(tb)[1].lnum, 1)
+eq("apply-on-save and diagnostic on write", { has_note("applied"), vim.diagnostic.get(tb)[1].lnum }, { true, 1 })
 fake["execute-template"] = { code = 0, stdout = "" }
 vim.api.nvim_exec_autocmds("BufWritePost", { buffer = tb })
-vim.wait(1000, function()
+wait_for(function()
   return #vim.diagnostic.get(tb) == 0
 end)
 eq("clean render clears diagnostics", #vim.diagnostic.get(tb), 0)
 
--- cold-cache :wq drains pending apply-on-save on VimLeavePre so `chezmoi apply`
--- still spawns before Neovim exits
 do
   resolve.invalidate()
   local a0 = spawns["apply"]
@@ -1128,230 +896,197 @@ do
   eq("VimLeavePre drains cold-cache apply-on-save", spawns["apply"], a0 + 1)
 end
 
--- saving chezmoi's own source state reports chezmoi's warnings, never applies
-local sb = vim.api.nvim_create_buf(false, true)
-vim.api.nvim_buf_set_name(sb, SRC .. "/.chezmoi.toml.tmpl")
-fake["status"] = {
-  code = 0,
-  stdout = "",
-  stderr = "chezmoi: warning: config file template has changed, run chezmoi init to regenerate config file\n",
-}
-clear_notes()
-local apply_spawns = spawns["apply"]
-vim.api.nvim_exec_autocmds("BufWritePost", { buffer = sb })
-vim.wait(1000, function()
-  return has_note("run chezmoi init")
-end)
-eq("source-state save surfaces chezmoi's warning", has_note("config file template has changed"), true)
-eq("source-state save strips the chezmoi: warning: prefix", has_note("chezmoi: warning:"), false)
-eq("source-state save does not apply", spawns["apply"], apply_spawns)
-
--- the same standing warning is not repeated on the next save
-clear_notes()
-vim.api.nvim_exec_autocmds("BufWritePost", { buffer = sb })
-vim.wait(300)
-eq("standing warning reported once, not per save", #notes, 0)
-
--- a clean status says nothing, and re-arms so the warning is reported again if
--- the condition comes back
-fake["status"] = { code = 0, stdout = "MM .zshrc\n", stderr = "" }
-clear_notes()
-vim.api.nvim_exec_autocmds("BufWritePost", { buffer = sb })
-vim.wait(300)
-eq("source-state save quiet when chezmoi has no warning", #notes, 0)
-
-fake["status"] = {
-  code = 0,
-  stdout = "",
-  stderr = "chezmoi: warning: config file template has changed, run chezmoi init to regenerate config file\n",
-}
-clear_notes()
-vim.api.nvim_exec_autocmds("BufWritePost", { buffer = sb })
-vim.wait(1000, function()
-  return has_note("run chezmoi init")
-end)
-eq("warning reported again after it clears and returns", has_note("run chezmoi init"), true)
-
--- saving an undeployed repo file (source-root README) neither applies nor errors
+-- Source-state save warnings: deduplicated until cleared and returned; never applies
 do
-  fake["managed"] = { code = 0, stdout = SRC .. "/dot_zshrc.tmpl\n" }
-  resolve.invalidate()
-  local ub = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(ub, SRC .. "/README.md")
+  local sb = make_buf(SRC .. "/.chezmoi.toml.tmpl")
+  local warn_ret = {
+    code = 0,
+    stdout = "",
+    stderr = "chezmoi: warning: config file template has changed, run chezmoi init to regenerate config file\n",
+  }
+  fake["status"] = warn_ret
+  clear_notes()
+  local a0 = spawns["apply"]
+  vim.api.nvim_exec_autocmds("BufWritePost", { buffer = sb })
+  wait_for(function()
+    return has_note("run chezmoi init")
+  end)
+  eq("source-state save surfaces stripped warning and skips apply", {
+    has_note("config file template has changed"),
+    has_note("chezmoi: warning:"),
+    spawns["apply"],
+  }, { true, false, a0 })
+
+  clear_notes()
+  vim.api.nvim_exec_autocmds("BufWritePost", { buffer = sb })
+  flush()
+  eq("standing warning reported once", #notes, 0)
+
+  fake["status"] = { code = 0, stdout = "MM .zshrc\n", stderr = "" }
+  clear_notes()
+  vim.api.nvim_exec_autocmds("BufWritePost", { buffer = sb })
+  flush()
+  eq("clean status stays quiet", #notes, 0)
+
+  fake["status"] = warn_ret
+  clear_notes()
+  vim.api.nvim_exec_autocmds("BufWritePost", { buffer = sb })
+  wait_for(function()
+    return has_note("run chezmoi init")
+  end)
+  eq("warning re-arms after clearing", has_note("run chezmoi init"), true)
+end
+
+-- Undeployed repo file save is silent and never applies
+do
+  local ub = make_buf(SRC .. "/README.md")
   clear_notes()
   local a0 = spawns["apply"]
   vim.api.nvim_exec_autocmds("BufWritePost", { buffer = ub })
-  vim.wait(300)
-  eq("undeployed repo file save does not apply", spawns["apply"], a0)
-  eq("undeployed repo file save is silent", #notes, 0)
+  flush()
+  eq("undeployed repo file save does not apply and is silent", { spawns["apply"], #notes }, { a0, 0 })
 end
 
 -- notify_on_open fires once per buffer
 clear_notes()
 vim.api.nvim_exec_autocmds("BufReadPost", { buffer = tb })
-eq("notify_on_open announces managed file", has_note("applies on save"), true)
+local first_note = has_note("applies on save")
 clear_notes()
 vim.api.nvim_exec_autocmds("BufReadPost", { buffer = tb })
-eq("notify_on_open fires only once", has_note("applies on save"), false)
+eq("notify_on_open fires once", { first_note, has_note("applies on save") }, { true, false })
 
-local function preview_dest()
-  for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b):match("^chezmoi%-preview://") then
-      return b
-    end
-  end
-end
-
--- :Chezmoi preview renders into a split, re-renders live as you type, keeps the
--- last valid render on error, toggles closed
+-- :Chezmoi preview: render, live updates, unchanged skip, error retention,
+-- .chezmoitemplates/ trigger, toggle, reopen, split orientation, non-template guard
 do
   resolve.seed(tb, "zsh")
   fake["execute-template"] = { code = 0, stdout = "rendered ok\n" }
   vim.api.nvim_set_current_buf(tb)
   vim.cmd("Chezmoi preview")
-  local dest
-  vim.wait(1000, function()
-    for _, b in ipairs(vim.api.nvim_list_bufs()) do
-      if vim.api.nvim_buf_get_name(b):match("^chezmoi%-preview://") then
-        dest = b
-        return vim.api.nvim_buf_get_lines(b, 0, -1, false)[1] == "rendered ok"
-      end
-    end
-    return false
+  local dest = preview_dest()
+  wait_for(function()
+    return vim.api.nvim_buf_get_lines(dest, 0, -1, false)[1] == "rendered ok"
   end)
-  eq("preview renders template output", vim.api.nvim_buf_get_lines(dest, 0, -1, false), { "rendered ok" })
-  eq("preview buffer typed as target ft", vim.bo[dest].filetype, "zsh")
-  eq("preview default split is vertical", vim.fn.winlayout()[1], "row")
+  eq("preview renders with target ft in vertical split", {
+    vim.api.nvim_buf_get_lines(dest, 0, -1, false),
+    vim.bo[dest].filetype,
+    vim.fn.winlayout()[1],
+  }, { { "rendered ok" }, "zsh", "row" })
 
-  -- editing the source (bumps changedtick) drives a debounced live re-render
   fake["execute-template"] = { code = 0, stdout = "re-rendered\n" }
   vim.api.nvim_buf_set_lines(tb, 0, -1, false, { "{{ .edit }}" })
   vim.api.nvim_exec_autocmds("TextChanged", { buffer = tb })
-  vim.wait(1000, function()
+  wait_for(function()
     return vim.api.nvim_buf_get_lines(dest, 0, -1, false)[1] == "re-rendered"
   end)
   eq("preview re-renders live on text change", vim.api.nvim_buf_get_lines(dest, 0, -1, false), { "re-rendered" })
 
-  -- identical render output: the render runs (src changed) but the preview buffer
-  -- is left untouched — no rewrite, hence no redraw/treesitter reparse. dest is a
-  -- nofile buffer, so only nvim_buf_set_lines would bump its changedtick.
+  -- unchanged output skips buffer rewrite (changedtick stays put)
   local dtick = vim.api.nvim_buf_get_changedtick(dest)
+  local e0 = spawns["execute-template"]
   vim.api.nvim_buf_set_lines(tb, 0, -1, false, { "{{ .edit }} -- same output" })
   vim.api.nvim_exec_autocmds("TextChanged", { buffer = tb })
-  vim.wait(500, function()
-    return false
+  wait_for(function()
+    return spawns["execute-template"] > e0
   end)
+  flush()
   eq("preview skips rewrite when output unchanged", vim.api.nvim_buf_get_changedtick(dest), dtick)
 
-  -- invalid template: keep the last valid render, don't clobber it with the error
+  -- invalid template keeps last valid output
+  e0 = spawns["execute-template"]
   fake["execute-template"] = { code = 1, stderr = "chezmoi: template: bad" }
   vim.api.nvim_buf_set_lines(tb, 0, -1, false, { "{{ if }}" })
   vim.api.nvim_exec_autocmds("TextChanged", { buffer = tb })
-  vim.wait(500, function()
-    return false
+  wait_for(function()
+    return spawns["execute-template"] > e0
   end)
+  flush()
   eq("preview keeps last valid render on error", vim.api.nvim_buf_get_lines(dest, 0, -1, false), { "re-rendered" })
 
-  -- a source can be a bare passthrough to .chezmoitemplates/, whose content
-  -- execute-template reads from disk — so those files drive the preview too,
-  -- on write (nothing is on disk to render until then)
+  -- .chezmoitemplates/ write triggers re-render; unrelated writes do not
   fake["execute-template"] = { code = 0, stdout = "from template\n" }
   vim.api.nvim_exec_autocmds("BufWritePost", { pattern = SRC .. "/.chezmoitemplates/part.tmpl" })
-  vim.wait(1000, function()
+  wait_for(function()
     return vim.api.nvim_buf_get_lines(dest, 0, -1, false)[1] == "from template"
   end)
-  eq("template write re-renders the preview", vim.api.nvim_buf_get_lines(dest, 0, -1, false), { "from template" })
+  eq("template write re-renders preview", vim.api.nvim_buf_get_lines(dest, 0, -1, false), { "from template" })
 
   local otick = vim.api.nvim_buf_get_changedtick(dest)
   fake["execute-template"] = { code = 0, stdout = "unrelated\n" }
   vim.api.nvim_exec_autocmds("BufWritePost", { pattern = SRC .. "/dot_elsewhere.tmpl" })
-  vim.wait(300, function()
-    return false
-  end)
-  eq("write outside .chezmoitemplates leaves the preview alone", vim.api.nvim_buf_get_changedtick(dest), otick)
+  flush()
+  eq("write outside .chezmoitemplates leaves preview alone", vim.api.nvim_buf_get_changedtick(dest), otick)
 
   vim.api.nvim_set_current_buf(tb)
   vim.cmd("Chezmoi preview")
   eq("preview toggles closed", vim.api.nvim_buf_is_valid(dest), false)
 
-  -- with the preview gone the template watcher drops itself instead of
-  -- rendering into a dead buffer
   fake["execute-template"] = { code = 0, stdout = "orphaned\n" }
   vim.api.nvim_exec_autocmds("BufWritePost", { pattern = SRC .. "/.chezmoitemplates/part.tmpl" })
-  eq("template watcher survives a closed preview", vim.api.nvim_buf_is_valid(dest), false)
+  eq("template watcher survives closed preview", vim.api.nvim_buf_is_valid(dest), false)
 
-  -- reopened on the same source: the closed preview's leftover callbacks must
-  -- not tear down the new one, so edits still reach it live
   vim.api.nvim_set_current_buf(tb)
   vim.cmd("Chezmoi preview")
   local reopened = preview_dest()
   fake["execute-template"] = { code = 0, stdout = "still live\n" }
   vim.api.nvim_buf_set_lines(tb, 0, -1, false, { "{{ .again }}" })
   vim.api.nvim_exec_autocmds("TextChanged", { buffer = tb })
-  vim.wait(1000, function()
+  wait_for(function()
     return vim.api.nvim_buf_get_lines(reopened, 0, -1, false)[1] == "still live"
   end)
   eq("reopened preview keeps live updates", vim.api.nvim_buf_get_lines(reopened, 0, -1, false), { "still live" })
   vim.cmd("Chezmoi preview")
 
-  -- preview.split = "horizontal" opens a horizontal split instead
   ct.config.preview.split = "horizontal"
   fake["execute-template"] = { code = 0, stdout = "rendered ok\n" }
   vim.cmd("Chezmoi preview")
   eq("preview split honors horizontal", vim.fn.winlayout()[1], "col")
-  vim.cmd("Chezmoi preview") -- toggle closed again
+  vim.cmd("Chezmoi preview")
   ct.config.preview.split = "vertical"
 
   clear_notes()
-  local plain = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_set_current_buf(plain)
+  local plain = make_buf(nil, { listed = true, current = true })
   vim.cmd("Chezmoi preview")
   eq("preview refuses non-template buffers", has_note("not a chezmoi template buffer"), true)
+  vim.api.nvim_buf_delete(plain, { force = true })
 end
 
--- one render in flight per preview: a trigger landing mid-render is queued, not
--- spawned alongside (two racing spawns can finish out of order and leave the
--- older output up). Renders are held here until released by hand.
+-- Preview render serialization and source-wipe teardown
 do
   local commands = require("chezmoi-template.commands")
-  local real_exec = resolve.execute_template
-  local held = {}
+  local real_exec, held = resolve.execute_template, {}
   resolve.execute_template = function(_, cb)
     held[#held + 1] = cb
   end
   vim.api.nvim_set_current_buf(tb)
   vim.cmd("Chezmoi preview")
   local dest = preview_dest()
-  local part = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(part, SRC .. "/.chezmoitemplates/serial.tmpl")
+  local part = make_buf(SRC .. "/.chezmoitemplates/serial.tmpl")
   vim.api.nvim_exec_autocmds("BufWritePost", { buffer = part })
   eq("render queued while one is in flight", #held, 1)
   held[1]({ code = 0, stdout = "older\n" })
-  vim.wait(1000, function()
+  wait_for(function()
     return #held == 2
   end)
-  eq("queued render runs once the first lands", #held, 2)
+  eq("queued render runs once first lands", #held, 2)
   held[2]({ code = 0, stdout = "newer\n" })
-  vim.wait(1000, function()
+  wait_for(function()
     return vim.api.nvim_buf_get_lines(dest, 0, -1, false)[1] == "newer"
   end)
-  eq("preview settles on the newest render", vim.api.nvim_buf_get_lines(dest, 0, -1, false), { "newer" })
+  eq("preview settles on newest render", vim.api.nvim_buf_get_lines(dest, 0, -1, false), { "newer" })
   resolve.execute_template = real_exec
   vim.cmd("Chezmoi preview")
 
-  -- deleting the source tears its preview down: the timer and the template
-  -- watcher would otherwise render a buffer that no longer exists
-  local wsrc = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(wsrc, SRC .. "/dot_wiped.tmpl")
-  vim.api.nvim_set_current_buf(wsrc)
-  vim.bo[wsrc].filetype = "gotmpl"
+  local wsrc = make_buf(SRC .. "/dot_wiped.tmpl", { listed = true, ft = "gotmpl", current = true })
   fake["execute-template"] = { code = 0, stdout = "x\n" }
   vim.cmd("Chezmoi preview")
-  eq("preview open before the source is wiped", commands.preview_is_open(wsrc), true)
+  eq("preview open before source is wiped", commands.preview_is_open(wsrc), true)
   vim.api.nvim_buf_delete(wsrc, { force = true })
-  eq("wiping the source tears its preview down", commands.preview_is_open(wsrc), false)
-  local ok = pcall(vim.api.nvim_exec_autocmds, "BufWritePost", { buffer = part })
-  eq("template write after the source is gone does not error", ok, true)
+  eq("wiping source tears preview down", commands.preview_is_open(wsrc), false)
+  eq(
+    "template write after source gone does not error",
+    pcall(vim.api.nvim_exec_autocmds, "BufWritePost", { buffer = part }),
+    true
+  )
   local orphan = preview_dest()
   if orphan then
     vim.api.nvim_buf_delete(orphan, { force = true })
@@ -1359,57 +1094,45 @@ do
   vim.api.nvim_buf_delete(part, { force = true })
 end
 
--- diagnostics: a superseded check cannot bring back an error the newer one
--- cleared, and every gotmpl buffer is checked on write, not only *.tmpl names
+-- diagnostics: superseded check dropped; non-*.tmpl gotmpl buffers checked
 do
-  local real_exec = resolve.execute_template
-  local held = {}
+  local real_exec, held = resolve.execute_template, {}
   resolve.execute_template = function(_, cb)
     held[#held + 1] = cb
   end
-  local db = vim.api.nvim_create_buf(false, true)
+  local db = make_buf()
   diagnostics.check(db)
   diagnostics.check(db)
   held[2]({ code = 0, stdout = "" })
   held[1]({ code = 1, stderr = "chezmoi: template: default:1: stale" })
-  vim.wait(300)
+  flush()
   eq("superseded check cannot restore its error", #vim.diagnostic.get(db), 0)
   resolve.execute_template = real_exec
 
-  local eb = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(eb, SRC .. "/encrypted_diag.tmpl.age")
-  vim.bo[eb].filetype = "gotmpl"
-  fake["execute-template"] = { code = 1, stderr = "chezmoi: template: default:1: boom" }
-  vim.api.nvim_exec_autocmds("BufWritePost", { buffer = eb })
-  vim.wait(1000, function()
-    return #vim.diagnostic.get(eb) > 0
+  local eb = make_buf(SRC .. "/encrypted_diag.tmpl.age", { ft = "gotmpl" })
+  with_fake({ ["execute-template"] = { code = 1, stderr = "chezmoi: template: default:1: boom" } }, function()
+    vim.api.nvim_exec_autocmds("BufWritePost", { buffer = eb })
+    wait_for(function()
+      return #vim.diagnostic.get(eb) > 0
+    end)
+    eq("diagnostics check gotmpl buffers not named *.tmpl", #vim.diagnostic.get(eb), 1)
   end)
-  eq("diagnostics check gotmpl buffers not named *.tmpl", #vim.diagnostic.get(eb), 1)
-  fake["execute-template"] = { code = 0, stdout = "rendered ok\n" }
 end
 
--- the config file template is rendered with --init, which is what defines the
--- init functions (writeToStdout, promptString, ...); no other template gets it
+-- Config file template renders with --init; no other template gets it
 do
-  local function scratch(name)
-    local b = vim.api.nvim_create_buf(false, true)
-    vim.api.nvim_buf_set_name(b, name)
-    vim.bo[b].filetype = "gotmpl"
-    return b
-  end
   local function used_init()
     return sent["execute-template"] and vim.tbl_contains(sent["execute-template"], "--init")
   end
   local function on_write(name)
-    local b = scratch(name)
+    local b = make_buf(name, { ft = "gotmpl" })
     sent["execute-template"] = nil
     vim.api.nvim_exec_autocmds("BufWritePost", { buffer = b })
     vim.api.nvim_buf_delete(b, { force = true })
     return used_init()
   end
   local function on_preview(name)
-    local b = scratch(name)
-    vim.api.nvim_set_current_buf(b)
+    local b = make_buf(name, { ft = "gotmpl", current = true })
     sent["execute-template"] = nil
     vim.cmd("Chezmoi preview")
     local flag = used_init()
@@ -1418,80 +1141,71 @@ do
     return flag
   end
 
-  eq("config template diagnostics use --init", on_write(SRC .. "/.chezmoi.yaml.tmpl"), true)
-  eq("ordinary template diagnostics skip --init", on_write(SRC .. "/dot_init.tmpl"), false)
-  eq("other special files skip --init", on_write(SRC .. "/.chezmoiexternal.toml.tmpl"), false)
-  eq("unsupported config format skips --init", on_write(SRC .. "/.chezmoi.ini.tmpl"), false)
-  eq("partials skip --init", on_write(SRC .. "/.chezmoitemplates/.chezmoi.toml.tmpl"), false)
-  eq("config template preview uses --init", on_preview(SRC .. "/.chezmoi.json.tmpl"), true)
-  eq("ordinary template preview skips --init", on_preview(SRC .. "/dot_initp.tmpl"), false)
-  eq("config template name outside the source dir skips --init", on_preview(SRC .. "x/.chezmoi.toml.tmpl"), false)
+  for _, c in ipairs({
+    { "config template diagnostics use --init", on_write, SRC .. "/.chezmoi.yaml.tmpl", true },
+    { "ordinary template diagnostics skip --init", on_write, SRC .. "/dot_init.tmpl", false },
+    { "other special files skip --init", on_write, SRC .. "/.chezmoiexternal.toml.tmpl", false },
+    { "unsupported config format skips --init", on_write, SRC .. "/.chezmoi.ini.tmpl", false },
+    { "partials skip --init", on_write, SRC .. "/.chezmoitemplates/.chezmoi.toml.tmpl", false },
+    { "config template preview uses --init", on_preview, SRC .. "/.chezmoi.json.tmpl", true },
+    { "ordinary template preview skips --init", on_preview, SRC .. "/dot_initp.tmpl", false },
+    { "config template outside source dir skips --init", on_preview, SRC .. "x/.chezmoi.toml.tmpl", false },
+  }) do
+    eq(c[1], c[2](c[3]), c[4])
+  end
   eq("is_config_template nil -> false", resolve.is_config_template(nil), false)
-
-  -- two-argument execute_template skips --init
   sent["execute-template"] = nil
   resolve.execute_template("{{ .chezmoi.os }}", function() end)
   eq("2-arg execute_template skips --init", used_init(), false)
 
   -- renaming a previewed buffer to the config template switches to --init
-  do
-    local rb = scratch(SRC .. "/dot_rename_preview.tmpl")
-    vim.api.nvim_set_current_buf(rb)
-    sent["execute-template"] = nil
-    vim.cmd("Chezmoi preview")
-    eq("preview before rename skips --init", used_init(), false)
-    vim.wait(50) -- let the initial render callback clear st.rendering
-    vim.api.nvim_buf_set_name(rb, SRC .. "/.chezmoi.yaml.tmpl")
-    local part = vim.api.nvim_create_buf(false, true)
-    vim.api.nvim_buf_set_name(part, SRC .. "/.chezmoitemplates/rename_trigger.tmpl")
-    sent["execute-template"] = nil
-    vim.api.nvim_exec_autocmds("BufWritePost", { buffer = part })
-    eq("preview after rename uses --init", used_init(), true)
-    vim.cmd("Chezmoi preview")
-    vim.api.nvim_buf_delete(part, { force = true })
-    vim.api.nvim_buf_delete(rb, { force = true })
-  end
+  local rb = make_buf(SRC .. "/dot_rename_preview.tmpl", { ft = "gotmpl", current = true })
+  sent["execute-template"] = nil
+  vim.cmd("Chezmoi preview")
+  eq("preview before rename skips --init", used_init(), false)
+  flush()
+  vim.api.nvim_buf_set_name(rb, SRC .. "/.chezmoi.yaml.tmpl")
+  local part = make_buf(SRC .. "/.chezmoitemplates/rename_trigger.tmpl")
+  sent["execute-template"] = nil
+  vim.api.nvim_exec_autocmds("BufWritePost", { buffer = part })
+  eq("preview after rename uses --init", used_init(), true)
+  vim.cmd("Chezmoi preview")
+  vim.api.nvim_buf_delete(part, { force = true })
+  vim.api.nvim_buf_delete(rb, { force = true })
 
-  -- nonzero exit with empty stderr (e.g. `{{ exit 1 }}`) surfaces a diagnostic
-  do
-    local eb = scratch(SRC .. "/.chezmoi.yaml.tmpl")
-    fake["execute-template"] = { code = 1, stdout = "", stderr = "" }
+  -- nonzero exit with empty stderr surfaces exit code diagnostic
+  with_fake({ ["execute-template"] = { code = 1, stdout = "", stderr = "" } }, function()
+    local eb = make_buf(SRC .. "/.chezmoi.yaml.tmpl", { ft = "gotmpl" })
     vim.api.nvim_exec_autocmds("BufWritePost", { buffer = eb })
-    vim.wait(1000, function()
+    wait_for(function()
       return #vim.diagnostic.get(eb) > 0
     end)
     local d = vim.diagnostic.get(eb)
-    eq("empty-stderr failure surfaces a diagnostic", #d, 1)
-    eq("empty-stderr diagnostic reports exit code", d[1].message:find("code 1", 1, true) ~= nil, true)
+    eq("empty-stderr failure reports exit code", { #d, d[1].message:find("code 1", 1, true) ~= nil }, { 1, true })
     vim.api.nvim_buf_delete(eb, { force = true })
-    fake["execute-template"] = { code = 0, stdout = "rendered ok\n" }
-  end
+  end)
 
   local real_source_dir = resolve.source_dir
-  ---@diagnostic disable-next-line: duplicate-set-field
   resolve.source_dir = function()
     return nil
   end
   eq("no source dir means no --init", on_preview(SRC .. "/.chezmoi.yml.tmpl"), false)
-
-  -- buffer names are symlink-resolved while source_dir may not be (needs
-  -- symlink rights, so not on Windows)
   if vim.fn.has("win32") == 0 then
     local link = vim.fn.tempname()
-    assert((vim.uv or vim.loop).fs_symlink(SRC, link))
-    ---@diagnostic disable-next-line: duplicate-set-field
+    assert(uv.fs_symlink(SRC, link))
     resolve.source_dir = function()
       return link .. "/"
     end
-    eq("symlinked source dir preview uses --init", on_preview(SRC .. "/.chezmoi.jsonc.tmpl"), true)
-    eq("symlinked source dir diagnostics use --init", on_write(SRC .. "/.chezmoi.jsonc.tmpl"), true)
+    eq("symlinked source dir uses --init", {
+      on_preview(SRC .. "/.chezmoi.jsonc.tmpl"),
+      on_write(SRC .. "/.chezmoi.jsonc.tmpl"),
+    }, { true, true })
     os.remove(link)
   end
   resolve.source_dir = real_source_dir
 end
 
--- :Chezmoi! apply with no chezmoi on PATH reports it instead of throwing from
--- the spawn
+-- :Chezmoi! apply without chezmoi binary reports error instead of throwing
 do
   local real_has = resolve.has_chezmoi
   resolve.has_chezmoi = function()
@@ -1500,772 +1214,430 @@ do
   clear_notes()
   local ok = pcall(vim.cmd, "Chezmoi! apply")
   resolve.has_chezmoi = real_has
-  eq("apply without chezmoi does not throw", ok, true)
-  eq("apply without chezmoi is reported", has_note("chezmoi executable not found"), true)
+  eq("apply without chezmoi reports error cleanly", { ok, has_note("chezmoi executable not found") }, { true, true })
 end
 
--- gf follows a {{ template "name" }} argument into .chezmoitemplates/, and the
--- opt-in buffer-local keymaps ride the same managed-buffer autocmd
+-- includeexpr + buffer-local keymaps + which-key integration
 do
   local commands = require("chezmoi-template.commands")
   vim.fn.mkdir(SRC .. "/.chezmoitemplates/sub", "p")
-  local pf = assert(io.open(SRC .. "/.chezmoitemplates/part.tmpl", "w"))
-  pf:write("hi\n")
-  pf:close()
+  write_bytes(SRC .. "/.chezmoitemplates/part.tmpl", "hi\n")
 
-  eq("includeexpr resolves a template name", commands.includeexpr("part.tmpl"), SRC .. "/.chezmoitemplates/part.tmpl")
-  eq("includeexpr leaves unknown names alone", commands.includeexpr("nope.tmpl"), "nope.tmpl")
-  eq("includeexpr ignores directories", commands.includeexpr("sub"), "sub")
+  eq("includeexpr resolves template, ignores unknown/dir", {
+    commands.includeexpr("part.tmpl"),
+    commands.includeexpr("nope.tmpl"),
+    commands.includeexpr("sub"),
+  }, { SRC .. "/.chezmoitemplates/part.tmpl", "nope.tmpl", "sub" })
 
   local real_source_dir = resolve.source_dir
-  ---@diagnostic disable-next-line: duplicate-set-field
   resolve.source_dir = function()
     return nil
   end
-  eq("includeexpr is a no-op without a source dir", commands.includeexpr("part.tmpl"), "part.tmpl")
+  eq("includeexpr no-op without source dir", commands.includeexpr("part.tmpl"), "part.tmpl")
   resolve.source_dir = real_source_dir
 
-  -- 'includeexpr' is set per managed buffer, never on foreign ones, and never
-  -- over a value someone else already owns
-  local ib = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(ib, SRC .. "/dot_include.tmpl")
-  vim.api.nvim_exec_autocmds("BufReadPost", { buffer = ib })
-  eq("managed buffer gets includeexpr", vim.bo[ib].includeexpr:find("commands", 1, true) ~= nil, true)
-  eq("keymaps stay off by default", #vim.api.nvim_buf_get_keymap(ib, "n"), 0)
-
-  local ub = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(ub, vim.fs.normalize(vim.fn.getcwd()) .. "/chezmoi-test-outside.tmpl")
-  vim.api.nvim_exec_autocmds("BufReadPost", { buffer = ub })
-  eq("unmanaged buffer keeps its includeexpr", vim.bo[ub].includeexpr, "")
-
-  local kb = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(kb, SRC .. "/dot_keep.tmpl")
+  local ib = make_buf(SRC .. "/dot_include.tmpl", { listed = true })
+  local ub = make_buf(CWD .. "/chezmoi-test-outside.tmpl", { listed = true })
+  local kb = make_buf(SRC .. "/dot_keep.tmpl", { listed = true })
   vim.bo[kb].includeexpr = "MyOwn(v:fname)"
-  vim.api.nvim_exec_autocmds("BufReadPost", { buffer = kb })
-  eq("existing includeexpr is left alone", vim.bo[kb].includeexpr, "MyOwn(v:fname)")
+  for _, b in ipairs({ ib, ub, kb }) do
+    vim.api.nvim_exec_autocmds("BufReadPost", { buffer = b })
+  end
+  eq("includeexpr attached only to managed buffers without clobbering", {
+    vim.bo[ib].includeexpr:find("commands", 1, true) ~= nil,
+    #vim.api.nvim_buf_get_keymap(ib, "n"),
+    vim.bo[ub].includeexpr,
+    vim.bo[kb].includeexpr,
+  }, { true, 0, "", "MyOwn(v:fname)" })
 
-  -- keymaps + the which-key group, whose preview entry reports live state
-  ct.config.keymaps.enabled = true
-  ct.config.keymaps.prefix = ",z"
+  ct.config.keymaps.enabled, ct.config.keymaps.prefix = true, ",z"
   local wk_spec
   package.loaded["which-key"] = {
     add = function(s)
       wk_spec = s
     end,
   }
-  local wb = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(wb, SRC .. "/dot_wk.tmpl")
+  local wb = make_buf(SRC .. "/dot_wk.tmpl", { listed = true, ft = "gotmpl", current = true })
   vim.api.nvim_exec_autocmds("BufReadPost", { buffer = wb })
   local maps = {}
   for _, m in ipairs(vim.api.nvim_buf_get_keymap(wb, "n")) do
     maps[m.lhs] = m.rhs
   end
-  eq("keymaps.enabled binds the prefix", maps[",zp"], "<Cmd>Chezmoi preview<CR>")
-  eq("keymaps cover every subcommand", vim.tbl_count(maps), 6)
-  eq("which-key gets a chezmoi group", wk_spec[1].group, "chezmoi")
-  -- glyphs are built from codepoints: a literal Nerd Font character in the
-  -- source is one lossy copy/paste away from a silently blank icon
-  eq("group falls back to the built-in glyph", wk_spec[1].icon.icon, vim.fn.nr2char(0xf015) .. " ")
-  eq("every entry carries an icon", wk_spec[3].icon ~= nil and wk_spec[6].icon ~= nil, true)
-  eq("which-key entries are buffer-scoped", wk_spec[2].buffer, wb)
-  eq("which-key keeps static descs", wk_spec[3].desc, "Apply")
-  eq("preview desc reflects the closed state", wk_spec[2].desc(), "Preview")
-  eq("preview icon reflects the closed state", wk_spec[2].icon().color, "yellow")
+  eq(
+    "keymaps + which-key group defaults",
+    {
+      maps[",zp"],
+      vim.tbl_count(maps),
+      wk_spec[1].group,
+      wk_spec[1].icon.icon,
+      wk_spec[3].icon ~= nil and wk_spec[6].icon ~= nil,
+      wk_spec[2].buffer,
+      wk_spec[3].desc,
+      wk_spec[2].desc(),
+      wk_spec[2].icon().color,
+    },
+    { "<Cmd>Chezmoi preview<CR>", 6, "chezmoi", vim.fn.nr2char(0xf015) .. " ", true, wb, "Apply", "Preview", "yellow" }
+  )
 
   fake["execute-template"] = { code = 0, stdout = "wk\n" }
   resolve.seed(wb, "zsh")
-  vim.bo[wb].filetype = "gotmpl"
-  vim.api.nvim_set_current_buf(wb)
   vim.cmd("Chezmoi preview")
-  eq("preview_is_open true while the split lives", commands.preview_is_open(wb), true)
-  eq("preview_is_open defaults to the current buffer", commands.preview_is_open(), true)
-  eq("preview desc reflects the open state", wk_spec[2].desc(), "Close Preview")
-  eq("preview icon reflects the open state", wk_spec[2].icon().color, "green")
+  eq("preview open state in API and which-key", {
+    commands.preview_is_open(wb),
+    commands.preview_is_open(),
+    wk_spec[2].desc(),
+    wk_spec[2].icon().color,
+  }, { true, true, "Close Preview", "green" })
   vim.cmd("Chezmoi preview")
   eq("preview_is_open false once closed", commands.preview_is_open(wb), false)
 
   ct.config.keymaps.icon = "@"
-  local ob2 = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(ob2, SRC .. "/dot_wk2.tmpl")
+  local ob2 = make_buf(SRC .. "/dot_wk2.tmpl", { listed = true })
   vim.api.nvim_exec_autocmds("BufReadPost", { buffer = ob2 })
-  eq("keymaps.icon overrides the group glyph", wk_spec[1].icon.icon, "@")
-  ct.config.keymaps.icon = nil
+  eq("keymaps.icon overrides group glyph", wk_spec[1].icon.icon, "@")
 
+  ct.config.keymaps.icon, ct.config.keymaps.enabled, ct.config.keymaps.prefix = nil, false, "<localleader>c"
   package.loaded["which-key"] = nil
-  ct.config.keymaps.enabled = false
-  ct.config.keymaps.prefix = "<localleader>c"
   vim.fn.delete(SRC .. "/.chezmoitemplates", "rf")
 end
 
--- preview.diff marks the render against the deployed file in place: added and
--- changed lines highlighted, deleted lines back as virtual lines. One window,
--- no second buffer to keep in step.
-do
-  local deployed = vim.fs.normalize(vim.fn.getcwd()) .. "/chezmoi-test-diffme"
-  local df = assert(io.open(deployed, "w"))
-  df:write("one\ntwo\nthree\n")
-  df:close()
+-- preview.diff: in-place marks, backoff, live=false, diff=false, ignored/failed, cross-tab winbar
+with_file(CWD .. "/chezmoi-test-diffme", "one\ntwo\nthree\n", function(deployed)
+  with_fake({
+    ["target-path"] = { code = 0, stdout = deployed .. "\n" },
+    managed = { code = 0, stdout = SRC .. "/dot_chezmoi-test-diffme.tmpl\n" },
+  }, function()
+    local db = make_buf(SRC .. "/dot_chezmoi-test-diffme.tmpl", { listed = true, ft = "gotmpl", current = true })
+    resolve.seed(db, "zsh")
+    local ns = vim.api.nvim_create_namespace("chezmoi-template.preview-diff")
+    local function marks(buf)
+      return vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+    end
 
-  local db = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(db, SRC .. "/dot_chezmoi-test-diffme.tmpl")
-  local prev_target, prev_managed = fake["target-path"], fake["managed"]
-  fake["target-path"] = { code = 0, stdout = deployed .. "\n" }
-  fake["managed"] = { code = 0, stdout = SRC .. "/dot_chezmoi-test-diffme.tmpl\n" }
-  resolve.invalidate()
-  resolve.seed(db, "zsh")
-  vim.bo[db].filetype = "gotmpl"
-
-  local ns = vim.api.nvim_create_namespace("chezmoi-template.preview-diff")
-  local function marks(buf)
-    return vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
-  end
-  local function preview_buf()
-    for _, b in ipairs(vim.api.nvim_list_bufs()) do
-      if vim.api.nvim_buf_get_name(b):find("chezmoi%-preview://") and vim.api.nvim_buf_is_valid(b) then
-        return b
+    ct.config.preview.diff = true
+    vim.cmd("silent! only")
+    fake["execute-template"] = { code = 0, stdout = "one\nCHANGED\nthree\nfour\n" }
+    vim.cmd("Chezmoi preview")
+    local dest = preview_dest()
+    wait_for(function()
+      return #marks(dest) > 0
+    end)
+    local added, virt = {}, nil
+    for _, m in ipairs(marks(dest)) do
+      if m[4].line_hl_group == "DiffAdd" then
+        added[#added + 1] = m[2]
       end
+      virt = virt or m[4].virt_lines
     end
-  end
+    table.sort(added)
+    eq("preview.diff marks additions, deletions, and winbar in one split", {
+      #vim.api.nvim_tabpage_list_wins(0),
+      vim.api.nvim_get_current_buf(),
+      added,
+      #marks(dest),
+      virt and virt[1][1][1],
+      virt and virt[1][1][2],
+      vim.wo[vim.fn.bufwinid(dest)].winbar:find("vs deployed", 1, true) ~= nil,
+    }, { 2, db, { 1, 3 }, 3, "two", "DiffDelete", true })
 
-  -- a line added by the render, one changed, one left alone
-  ct.config.preview.diff = true
-  vim.cmd("silent! only")
-  vim.api.nvim_set_current_buf(db)
-  fake["execute-template"] = { code = 0, stdout = "one\nCHANGED\nthree\nfour\n" }
-  vim.cmd("Chezmoi preview")
-  eq("diff stays in one preview window", #vim.api.nvim_tabpage_list_wins(0), 2)
-  eq("focus returns to the template", vim.api.nvim_get_current_buf(), db)
-  local dest = preview_buf()
-  vim.wait(1000, function()
-    return #marks(dest) > 0
-  end)
-  local added = {}
-  for _, m in ipairs(marks(dest)) do
-    if m[4].line_hl_group == "DiffAdd" then
-      added[#added + 1] = m[2]
+    -- marks clear once deployed file matches render
+    write_bytes(deployed, "one\nCHANGED\nthree\nfour\n")
+    vim.api.nvim_buf_set_lines(db, 0, -1, false, { "{{ .x }}" })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = db })
+    wait_for(function()
+      return #marks(dest) == 0
+    end)
+    eq("marks clear once deployed file catches up", #marks(dest), 0)
+    vim.cmd("Chezmoi preview")
+
+    -- slow render backs off to on-write and stays in winbar
+    clear_notes()
+    ct.config.preview.slow_ms = 20
+    fake["execute-template"] = { code = 0, stdout = "slow\n", delay_ms = 40 }
+    vim.cmd("silent! only")
+    vim.api.nvim_set_current_buf(db)
+    vim.cmd("Chezmoi preview")
+    dest = preview_dest()
+    wait_for(function()
+      return has_note("live preview paused")
+    end)
+    eq("slow render pauses live updates and labels winbar", {
+      has_note("live preview paused"),
+      vim.wo[vim.fn.bufwinid(dest)].winbar:find("on write", 1, true) ~= nil,
+    }, { true, true })
+    vim.cmd("Chezmoi preview")
+    ct.config.preview.slow_ms = 500
+
+    -- preview.live = false labels winbar from the start
+    ct.config.preview.live = false
+    vim.api.nvim_set_current_buf(db)
+    vim.cmd("Chezmoi preview")
+    eq(
+      "preview.live off labelled in winbar",
+      vim.wo[vim.fn.bufwinid(preview_dest())].winbar:find("on write", 1, true) ~= nil,
+      true
+    )
+    vim.cmd("Chezmoi preview")
+    ct.config.preview.live = true
+
+    -- preview.diff = false marks nothing and leaves winbar bare
+    ct.config.preview.diff = false
+    vim.api.nvim_set_current_buf(db)
+    fake["execute-template"] = { code = 0, stdout = "totally\ndifferent\n" }
+    vim.cmd("Chezmoi preview")
+    dest = preview_dest()
+    flush()
+    eq("preview.diff off unmarked and bare winbar", { #marks(dest), vim.wo[vim.fn.bufwinid(dest)].winbar }, { 0, "" })
+    vim.cmd("Chezmoi preview")
+
+    -- targetless, ignored, and failed-listing templates render unmarked
+    ct.config.preview.diff = true
+    local ig = make_buf(SRC .. "/README.md.tmpl", { listed = true, ft = "gotmpl", current = true })
+    fake["execute-template"] = { code = 0, stdout = "completely\ndifferent\n" }
+    for _, case in ipairs({
+      { "targetless template", { code = 1, stdout = "" }, { code = 0, stdout = "" } },
+      { "ignored template", { code = 0, stdout = deployed .. "\n" }, { code = 0, stdout = "" } },
+      { "failed managed listing", { code = 0, stdout = deployed .. "\n" }, { code = 1, stdout = "", stderr = "dup" } },
+    }) do
+      fake["target-path"], fake["managed"] = case[2], case[3]
+      resolve.invalidate()
+      vim.cmd("Chezmoi preview")
+      dest = preview_dest()
+      wait_for(function()
+        return vim.api.nvim_buf_get_lines(dest, 0, 1, false)[1] == "completely"
+      end)
+      flush()
+      eq(case[1] .. " preview unmarked", { #marks(dest), vim.wo[vim.fn.bufwinid(dest)].winbar }, { 0, "" })
+      vim.cmd("Chezmoi preview")
     end
-  end
-  table.sort(added)
-  eq("changed and added lines are highlighted", added, { 1, 3 })
-  eq("unchanged lines are left alone", #marks(dest), 3) -- 2 adds + 1 deletion
+    vim.api.nvim_buf_delete(ig, { force = true })
 
-  local virt
-  for _, m in ipairs(marks(dest)) do
-    virt = virt or m[4].virt_lines
-  end
-  eq("the replaced line comes back as a virtual line", virt and virt[1][1][1], "two")
-  eq("deleted text is marked as such", virt and virt[1][1][2], "DiffDelete")
-
-  -- apply-on-save rewrites the deployed file underneath the preview: the marks
-  -- have to follow, or they report changes that already landed
-  df = assert(io.open(deployed, "w"))
-  df:write("one\nCHANGED\nthree\nfour\n")
-  df:close()
-  vim.api.nvim_buf_set_lines(db, 0, -1, false, { "{{ .x }}" })
-  vim.api.nvim_exec_autocmds("TextChanged", { buffer = db })
-  vim.wait(1000, function()
-    return #marks(dest) == 0
+    -- switching tabs while deployed_target is pending still updates winbar
+    fake["target-path"] = { code = 0, stdout = deployed .. "\n" }
+    fake["managed"] = { code = 0, stdout = SRC .. "/dot_chezmoi-test-diffme.tmpl\n" }
+    resolve.invalidate()
+    vim.cmd("silent! only")
+    vim.api.nvim_set_current_buf(db)
+    fake["execute-template"] = { code = 0, stdout = "one\nCHANGED\nthree\n" }
+    vim.cmd("Chezmoi preview")
+    dest = preview_dest()
+    vim.cmd("tabnew")
+    wait_for(function()
+      return #marks(dest) > 0
+    end)
+    vim.cmd("tabclose")
+    eq(
+      "preview diff winbar updates across tabs",
+      vim.wo[vim.fn.bufwinid(dest)].winbar:find("vs deployed", 1, true) ~= nil,
+      true
+    )
+    vim.cmd("Chezmoi preview")
+    ct.config.preview.diff = false
   end)
-  eq("marks clear once the deployed file catches up", #marks(dest), 0)
+end)
 
-  eq("diff labels the pane", vim.wo[vim.fn.bufwinid(dest)].winbar:find("vs deployed", 1, true) ~= nil, true)
-  vim.cmd("Chezmoi preview") -- toggle closed
-
-  -- a render slower than slow_ms drops live to on-write. The notification says
-  -- so once; the winbar keeps saying so, since the condition holds until the
-  -- preview is reopened.
-  clear_notes()
-  ct.config.preview.slow_ms = 20
-  fake["execute-template"] = { code = 0, stdout = "slow\n", delay_ms = 40 }
-  vim.cmd("silent! only")
-  vim.api.nvim_set_current_buf(db)
-  vim.cmd("Chezmoi preview")
-  dest = preview_buf()
-  vim.wait(1000, function()
-    return has_note("live preview paused")
-  end)
-  eq("a slow render pauses live updates", has_note("live preview paused"), true)
-  eq(
-    "the paused state stays in the winbar",
-    vim.wo[vim.fn.bufwinid(dest)].winbar:find("on write", 1, true) ~= nil,
-    true
-  )
-  vim.cmd("Chezmoi preview")
-  ct.config.preview.slow_ms = 500
-
-  -- preview.live = false says the same thing from the start
-  ct.config.preview.live = false
-  vim.api.nvim_set_current_buf(db)
-  vim.cmd("Chezmoi preview")
-  dest = preview_buf()
-  eq("preview.live off is labelled too", vim.wo[vim.fn.bufwinid(dest)].winbar:find("on write", 1, true) ~= nil, true)
-  vim.cmd("Chezmoi preview")
-  ct.config.preview.live = true
-
-  -- preview.diff off marks nothing
-  ct.config.preview.diff = false
-  vim.cmd("silent! only")
-  vim.api.nvim_set_current_buf(db)
-  fake["execute-template"] = { code = 0, stdout = "totally\ndifferent\n" }
-  vim.cmd("Chezmoi preview")
-  dest = preview_buf()
-  vim.wait(500, function()
-    return false
-  end)
-  eq("preview.diff off marks nothing", #marks(dest), 0)
-  eq("preview.diff off leaves the winbar bare", vim.wo[vim.fn.bufwinid(dest)].winbar, "")
-  vim.cmd("Chezmoi preview")
-
-  -- a template with no deploy target has nothing to mark against, and renders
-  -- anyway: .chezmoitemplates/, .chezmoiscripts/, an unapplied file
-  ct.config.preview.diff = true
-  fake["target-path"] = { code = 1, stdout = "", stderr = "not managed" }
-  resolve.invalidate()
-  local nt = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(nt, SRC .. "/dot_chezmoi-test-untargeted.tmpl")
-  vim.bo[nt].filetype = "gotmpl"
-  vim.cmd("silent! only")
-  vim.api.nvim_set_current_buf(nt)
-  vim.cmd("Chezmoi preview")
-  eq("targetless template still previews", preview_buf() ~= nil, true)
-  eq("targetless template marks nothing", #marks(preview_buf()), 0)
-  vim.cmd("Chezmoi preview")
-
-  -- an ignored template (target-path answers, managed omits it) must not diff
-  -- against an unrelated destination file even when preview.diff is on
-  fake["target-path"] = { code = 0, stdout = deployed .. "\n" }
-  fake["managed"] = { code = 0, stdout = "" }
-  resolve.invalidate()
-  local ig = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(ig, SRC .. "/README.md.tmpl")
-  vim.bo[ig].filetype = "gotmpl"
-  vim.cmd("silent! only")
-  vim.api.nvim_set_current_buf(ig)
-  fake["execute-template"] = { code = 0, stdout = "completely\ndifferent\n" }
-  vim.cmd("Chezmoi preview")
-  dest = preview_buf()
-  vim.wait(300, function()
-    return vim.api.nvim_buf_get_lines(dest, 0, 1, false)[1] == "completely"
-  end)
-  eq("ignored template preview marks nothing", #marks(dest), 0)
-  eq("ignored template preview leaves winbar bare", vim.wo[vim.fn.bufwinid(dest)].winbar, "")
-  vim.cmd("Chezmoi preview")
-
-  -- failed managed listing also leaves preview unmarked (requires positive membership)
-  fake["managed"] = { code = 1, stdout = "", stderr = "duplicate source" }
-  resolve.invalidate()
-  vim.cmd("Chezmoi preview")
-  dest = preview_buf()
-  vim.wait(300, function()
-    return vim.api.nvim_buf_get_lines(dest, 0, 1, false)[1] == "completely"
-  end)
-  eq("failed managed listing preview marks nothing", #marks(dest), 0)
-  eq("failed managed listing preview leaves winbar bare", vim.wo[vim.fn.bufwinid(dest)].winbar, "")
-  vim.cmd("Chezmoi preview")
-  vim.api.nvim_buf_delete(ig, { force = true })
-
-  -- switching tabs while deployed_target is pending still updates the preview winbar
-  fake["managed"] = { code = 0, stdout = SRC .. "/dot_chezmoi-test-diffme.tmpl\n" }
-  resolve.invalidate()
-  vim.cmd("silent! only")
-  vim.api.nvim_set_current_buf(db)
-  fake["execute-template"] = { code = 0, stdout = "one\nCHANGED\nthree\n" }
-  vim.cmd("Chezmoi preview")
-  dest = preview_buf()
-  vim.cmd("tabnew")
-  vim.wait(1000, function()
-    return #marks(dest) > 0
-  end)
-  vim.cmd("tabclose")
-  eq(
-    "preview diff winbar updates across tabs",
-    vim.wo[vim.fn.bufwinid(dest)].winbar:find("vs deployed", 1, true) ~= nil,
-    true
-  )
-  vim.cmd("Chezmoi preview")
-  ct.config.preview.diff = false
-
-  vim.fn.delete(deployed)
-  fake["target-path"], fake["managed"] = prev_target, prev_managed
-  resolve.invalidate()
-end
-
--- redirect: opening a deployed managed file jumps to its source
+-- redirect, :Chezmoi! target guards, background targets, cold-start bootstrap
 do
-  -- deployed path outside the source dir; under cwd so no symlink resolution
-  -- (nvim_buf_set_name resolves /tmp -> /private/tmp on macOS)
-  local deployed = vim.fs.normalize(vim.fn.getcwd()) .. "/chezmoi-test-deployed"
-  fake["managed"] = { code = 0, stdout = deployed .. "\n" }
-  resolve.invalidate()
-  fake["source-path"] = { code = 0, stdout = SRC .. "/dot_chezmoi-test-deployed\n" }
-  local rb = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(rb, deployed)
-  vim.api.nvim_set_current_buf(rb)
-  clear_notes()
-  vim.api.nvim_exec_autocmds("BufReadPost", { buffer = rb })
-  vim.wait(1000, function()
-    return has_note("redirected to source")
+  local deployed = CWD .. "/chezmoi-test-deployed"
+  with_fake({
+    managed = { code = 0, stdout = deployed .. "\n" },
+    ["source-path"] = { code = 0, stdout = SRC .. "/dot_chezmoi-test-deployed\n" },
+  }, function()
+    local rb = make_buf(deployed, { listed = true, current = true })
+    clear_notes()
+    vim.api.nvim_exec_autocmds("BufReadPost", { buffer = rb })
+    wait_for(function()
+      return has_note("redirected to source")
+    end)
+    eq("redirect jumps to source and wipes target", {
+      has_note("redirected to source"),
+      bufname(0):find("dot_chezmoi%-test%-deployed$") ~= nil,
+      vim.api.nvim_buf_is_valid(rb),
+    }, { true, true, false })
+
+    with_file(deployed, "deployed\n", function()
+      fake["target-path"] = { code = 0, stdout = deployed .. "\n" }
+      fake["managed"] = { code = 0, stdout = deployed .. "\n" .. SRC .. "/dot_chezmoi-test-deployed\n" }
+      resolve.invalidate()
+      clear_notes()
+      vim.cmd("Chezmoi! target")
+      wait_for(function()
+        return bufname(0) == deployed
+      end)
+      flush()
+      eq(
+        "Chezmoi! target opens deployed without bouncing back",
+        { bufname(0), has_note("redirected to source") },
+        { deployed, false }
+      )
+      vim.api.nvim_buf_delete(0, { force = true })
+
+      -- switched window notifies instead of clobbering
+      local other = make_buf(SRC .. "/dot_chezmoi-test-other", { listed = true })
+      local src_buf = vim.fn.bufnr(SRC .. "/dot_chezmoi-test-deployed")
+      vim.cmd("silent! only")
+      vim.api.nvim_set_current_buf(src_buf)
+      resolve.invalidate()
+      clear_notes()
+      vim.cmd("Chezmoi! target")
+      vim.cmd("vsplit")
+      vim.api.nvim_set_current_buf(other)
+      wait_for(function()
+        return has_note("chezmoi-test-deployed")
+      end)
+      eq("Chezmoi! target notifies when window changed", {
+        vim.api.nvim_get_current_buf(),
+        has_note("chezmoi-test-deployed"),
+      }, { other, true })
+      vim.cmd("silent! only")
+
+      -- E37 under nohidden reports error and resets opening_target
+      local prev_hidden = vim.o.hidden
+      vim.o.hidden = false
+      vim.api.nvim_set_current_buf(src_buf)
+      vim.bo[src_buf].modified = true
+      clear_notes()
+      vim.cmd("Chezmoi! target")
+      wait_for(function()
+        return has_note("E37")
+      end)
+      eq("Chezmoi! target reports E37 under nohidden", has_note("E37"), true)
+      vim.bo[src_buf].modified, vim.o.hidden = false, prev_hidden
+
+      local rb2 = make_buf(deployed, { listed = true, current = true })
+      clear_notes()
+      vim.api.nvim_exec_autocmds("BufReadPost", { buffer = rb2 })
+      wait_for(function()
+        return has_note("redirected to source")
+      end)
+      eq("redirect still works after E37", has_note("redirected to source"), true)
+      vim.api.nvim_buf_delete(other, { force = true })
+      vim.api.nvim_buf_delete(src_buf, { force = true })
+    end)
+
+    -- background target buffer (no window) is left alone
+    local hidden = CWD .. "/chezmoi-test-hidden"
+    fake["managed"] = { code = 0, stdout = hidden .. "\n" }
+    resolve.invalidate()
+    local hb = make_buf(hidden, { listed = true })
+    clear_notes()
+    vim.api.nvim_exec_autocmds("BufReadPost", { buffer = hb })
+    flush()
+    eq(
+      "background target buffer not redirected",
+      { has_note("redirected to source"), vim.api.nvim_buf_is_valid(hb) },
+      { false, true }
+    )
+    vim.api.nvim_buf_delete(hb, { force = true })
   end)
-  eq("redirect jumps to the chezmoi source", has_note("redirected to source"), true)
-  eq("redirect edits the source path", vim.api.nvim_buf_get_name(0):find("dot_chezmoi%-test%-deployed$") ~= nil, true)
-  eq("redirect wipes the target buffer", vim.api.nvim_buf_is_valid(rb), false)
 
-  -- :Chezmoi! target from the source is a deliberate open: no bounce back
-  vim.fn.writefile({ "deployed" }, deployed)
-  local prev_target, prev_managed = fake["target-path"], fake["managed"]
-  fake["target-path"] = { code = 0, stdout = deployed .. "\n" }
-  -- one stub serves both listings: the deployed path feeds managed_set, the
-  -- source path feeds source_set
-  fake["managed"] = { code = 0, stdout = deployed .. "\n" .. SRC .. "/dot_chezmoi-test-deployed\n" }
-  resolve.invalidate()
-  clear_notes()
-  vim.cmd("Chezmoi! target")
-  vim.wait(300)
-  eq("Chezmoi! target lands on the deployed file", bufname(0), deployed)
-  eq("Chezmoi! target is not redirected back", has_note("redirected to source"), false)
-  vim.api.nvim_buf_delete(0, { force = true })
-
-  -- :Chezmoi! target: switching windows before the listing resolves notifies
-  -- instead of clobbering the other split; an edit error (E37 under nohidden)
-  -- reports the error and leaves redirect working
-  local other = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(other, SRC .. "/dot_chezmoi-test-other")
-  vim.cmd("silent! only")
-  local src_buf = vim.fn.bufnr(SRC .. "/dot_chezmoi-test-deployed")
-  vim.api.nvim_set_current_buf(src_buf)
-  resolve.invalidate()
-  clear_notes()
-  vim.cmd("Chezmoi! target")
-  vim.cmd("vsplit")
-  vim.api.nvim_set_current_buf(other)
-  vim.wait(1000, function()
-    return has_note("chezmoi-test-deployed")
-  end)
-  eq("Chezmoi! target does not clobber switched window", vim.api.nvim_get_current_buf(), other)
-  eq("Chezmoi! target notifies path when window changed", has_note("chezmoi-test-deployed"), true)
-  vim.cmd("silent! only")
-
-  local prev_hidden = vim.o.hidden
-  vim.o.hidden = false
-  vim.api.nvim_set_current_buf(src_buf)
-  vim.bo[src_buf].modified = true
-  clear_notes()
-  vim.cmd("Chezmoi! target")
-  vim.wait(1000, function()
-    return has_note("E37")
-  end)
-  eq("Chezmoi! target reports E37 under nohidden", has_note("E37"), true)
-  vim.bo[src_buf].modified = false
-  vim.o.hidden = prev_hidden
-  -- opening_target was reset despite E37, so redirect still works afterward
-  local rb2 = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(rb2, deployed)
-  vim.api.nvim_set_current_buf(rb2)
-  clear_notes()
-  vim.api.nvim_exec_autocmds("BufReadPost", { buffer = rb2 })
-  vim.wait(1000, function()
-    return has_note("redirected to source")
-  end)
-  eq("redirect still works after Chezmoi! target E37", has_note("redirected to source"), true)
-  vim.api.nvim_buf_delete(other, { force = true })
-  vim.api.nvim_buf_delete(src_buf, { force = true })
-  vim.fn.delete(deployed)
-  fake["target-path"], fake["managed"] = prev_target, prev_managed
-  resolve.invalidate()
-
-  -- a managed target loaded in the background (picker preview) has no window:
-  -- leave it alone
-  local hidden = vim.fs.normalize(vim.fn.getcwd()) .. "/chezmoi-test-hidden"
-  fake["managed"] = { code = 0, stdout = hidden .. "\n" }
-  resolve.invalidate()
-  local hb = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(hb, hidden)
-  clear_notes()
-  vim.api.nvim_exec_autocmds("BufReadPost", { buffer = hb })
-  vim.wait(300)
-  eq("background target buffer is not redirected", has_note("redirected to source"), false)
-  eq("background target buffer survives", vim.api.nvim_buf_is_valid(hb), true)
-  vim.api.nvim_buf_delete(hb, { force = true })
-end
-
--- bootstrap: with redirect on, a deployed managed file activates the plugin
--- from a cold start — the deployed path never passes is_managed, so without
--- the managed_set check the first file opened from a dashboard "config"
--- shortcut would stay on the target
-do
-  ct._registered = false
-  ct._activated = false
+  -- cold-start bootstrap with redirect enabled
+  ct._registered, ct._activated = false, false
   ct._register()
-  -- unnamed buffers pass through without activating
-  vim.api.nvim_exec_autocmds("BufReadPre", { buffer = vim.api.nvim_create_buf(false, true) })
+  vim.api.nvim_exec_autocmds("BufReadPre", { buffer = make_buf() })
   eq("unnamed buffer does not activate", ct._activated, false)
-  local deployed = vim.fs.normalize(vim.fn.getcwd()) .. "/chezmoi-test-cold"
-  fake["managed"] = { code = 0, stdout = deployed .. "\n" }
-  resolve.invalidate()
-  fake["source-path"] = { code = 0, stdout = SRC .. "/dot_chezmoi-test-cold\n" }
-  local cb = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(cb, deployed)
-  vim.api.nvim_set_current_buf(cb)
-  clear_notes()
-  vim.api.nvim_exec_autocmds("BufReadPre", { buffer = cb })
-  eq("deployed managed file activates the plugin (redirect on)", ct._activated, true)
-  vim.api.nvim_exec_autocmds("BufReadPost", { buffer = cb })
-  vim.wait(1000, function()
-    return has_note("redirected to source")
+
+  local cold = CWD .. "/chezmoi-test-cold"
+  with_fake({
+    managed = { code = 0, stdout = cold .. "\n" },
+    ["source-path"] = { code = 0, stdout = SRC .. "/dot_chezmoi-test-cold\n" },
+  }, function()
+    local cb = make_buf(cold, { listed = true, current = true })
+    clear_notes()
+    vim.api.nvim_exec_autocmds("BufReadPre", { buffer = cb })
+    eq("deployed file activates plugin on redirect", ct._activated, true)
+    vim.api.nvim_exec_autocmds("BufReadPost", { buffer = cb })
+    wait_for(function()
+      return has_note("redirected to source")
+    end)
+    eq("cold-start redirect lands on source and wipes target", {
+      bufname(0):find("dot_chezmoi%-test%-cold$") ~= nil,
+      vim.api.nvim_buf_is_valid(cb),
+    }, { true, false })
   end)
-  eq("cold-start redirect lands on the source", bufname(0):find("dot_chezmoi%-test%-cold$") ~= nil, true)
-  eq("cold-start redirect wipes the target buffer", vim.api.nvim_buf_is_valid(cb), false)
 end
 
--- :Chezmoi source from a deployed file / from inside the source dir
-do
-  clear_notes()
-  vim.api.nvim_set_current_buf(tb)
-  vim.cmd("Chezmoi source")
-  eq("Chezmoi source inside source dir just notifies", has_note("already in the chezmoi source directory"), true)
-end
+clear_notes()
+vim.api.nvim_set_current_buf(tb)
+vim.cmd("Chezmoi source")
+eq("Chezmoi source inside source dir notifies", has_note("already in the chezmoi source directory"), true)
 
--- picker entries: build() (pure), walk() (real fs), seed_preview, and the
--- vim.ui.select fallback backend with the pre-1.2 string-shorthand config
+-- picker: build, walk, _seed_preview, select, unknown backend, 4 plugin backends, decrypted previews
 do
   local picker = require("chezmoi-template.picker")
-
-  -- build(): exclude filtering + display mapping, sorted by display
   local rels = { "dot_zshrc.tmpl", ".chezmoi.toml.tmpl", ".git/config", ".chezmoidata.yaml", ".chezmoiignore" }
   local built = picker.build(rels, SRC .. "/", { display = "target", exclude = picker.DEFAULT_EXCLUDE })
-  eq("build hides internals, keeps .chezmoiignore", {
+  eq("picker.build hides internals and joins abs path", {
     built[1] and built[1].display,
     built[2] and built[2].display,
+    built[2] and built[2].abs,
     built[3],
-  }, { ".chezmoiignore", ".zshrc", nil })
-  eq("build joins abs source path", built[2].abs, SRC .. "/dot_zshrc.tmpl")
+  }, { ".chezmoiignore", ".zshrc", SRC .. "/dot_zshrc.tmpl", nil })
   eq(
-    "build source display keeps raw name",
+    "picker.build source display",
     picker.build({ "dot_zshrc.tmpl" }, SRC .. "/", { display = "source", exclude = {} })[1].display,
     "dot_zshrc.tmpl"
   )
   local coll = picker.build({ "dot_foo", "dot_foo.tmpl" }, SRC .. "/", { display = "target", exclude = {} })
-  eq("build disambiguates display collisions", { coll[1].display, coll[2].display }, { ".foo", ".foo (dot_foo.tmpl)" })
+  eq("picker.build disambiguates collisions", { coll[1].display, coll[2].display }, { ".foo", ".foo (dot_foo.tmpl)" })
 
-  -- walk(): source-relative files, .git pruned
   vim.fn.mkdir(SRC .. "/pick_walk/.git", "p")
-  local wf = assert(io.open(SRC .. "/pick_walk/dot_walkme.tmpl", "w"))
-  wf:write("hi\n")
-  wf:close()
-  local gf = assert(io.open(SRC .. "/pick_walk/.git/config", "w"))
-  gf:write("x\n")
-  gf:close()
+  write_bytes(SRC .. "/pick_walk/dot_walkme.tmpl", "hi\n")
+  write_bytes(SRC .. "/pick_walk/.git/config", "x\n")
   local walked = picker.walk(SRC .. "/")
-  eq("walk finds source-relative files", vim.tbl_contains(walked, "pick_walk/dot_walkme.tmpl"), true)
-  eq("walk prunes .git directories", vim.tbl_contains(walked, "pick_walk/.git/config"), false)
+  eq("picker.walk finds files and prunes .git", {
+    vim.tbl_contains(walked, "pick_walk/dot_walkme.tmpl"),
+    vim.tbl_contains(walked, "pick_walk/.git/config"),
+  }, { true, false })
   vim.fn.delete(SRC .. "/pick_walk", "rf")
 
-  -- _seed_preview: clears stale vars, reseeds from the entry's source path
-  local prev_target = fake["target-path"]
-  fake["target-path"] = { code = 1, stdout = "" } -- unavailable -> name fallback
-  resolve.invalidate()
-  local pv = vim.api.nvim_create_buf(false, true)
-  vim.b[pv].chezmoi_target_ft = "stale"
-  picker._seed_preview(pv, SRC .. "/dot_profile.tmpl")
-  eq("seed_preview seeds preview buffer ft", vim.b[pv].chezmoi_target_ft, "sh")
-  picker._seed_preview(pv, "/outside/dot_x.tmpl")
-  eq("seed_preview clears stale vars for unmanaged paths", vim.b[pv].chezmoi_target_ft, nil)
-  fake["target-path"] = prev_target
+  with_fake({ ["target-path"] = { code = 1, stdout = "" } }, function()
+    local pv = make_buf(nil, { target_ft = "stale" })
+    picker._seed_preview(pv, SRC .. "/dot_profile.tmpl")
+    local seeded = vim.b[pv].chezmoi_target_ft
+    picker._seed_preview(pv, "/outside/dot_x.tmpl")
+    eq("seed_preview seeds and clears stale vars", { seeded, vim.b[pv].chezmoi_target_ft }, { "sh", nil })
+  end)
 
-  -- a running highlighter restarts in the language a plain file already had;
-  -- only templates switch to gotmpl (absent here, so that start may fail)
-  local lp = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_lines(lp, 0, -1, false, { "local x = 1" })
+  local lp = make_buf(nil, { lines = { "local x = 1" } })
   vim.treesitter.start(lp, "lua")
   picker._seed_preview(lp, SRC .. "/dot_config/init.lua")
-  local hl = vim.treesitter.highlighter.active[lp]
-  eq("seed_preview keeps a plain file's language", hl and hl.tree:lang(), "lua")
+  local hl_plain = vim.treesitter.highlighter.active[lp]
   picker._seed_preview(lp, SRC .. "/dot_config/init.lua.tmpl")
-  hl = vim.treesitter.highlighter.active[lp]
-  eq("seed_preview restarts templates as gotmpl", hl == nil or hl.tree:lang() == "gotmpl", true)
+  local hl_tmpl = vim.treesitter.highlighter.active[lp]
+  eq("seed_preview keeps plain lang and restarts templates", {
+    hl_plain and hl_plain.tree:lang(),
+    hl_tmpl == nil or hl_tmpl.tree:lang() == "gotmpl",
+  }, { "lua", true })
 
-  -- select fallback via the string shorthand (kept file reused by the
-  -- backend-stub block below, which removes it)
-  local pick_me = SRC .. "/dot_pick_me.tmpl"
-  local pmf = assert(io.open(pick_me, "w"))
-  pmf:write("# hi\n")
-  pmf:close()
-  ct.config.picker = "select"
-  local real_select = vim.ui.select
-  ---@diagnostic disable-next-line: duplicate-set-field
-  vim.ui.select = function(items, _, cb)
-    for _, it in ipairs(items) do
-      if it.display == ".pick_me" then
-        return cb(it)
+  with_file(SRC .. "/dot_pick_me.tmpl", "# hi\n", function(pick_me)
+    ct.config.picker = "select"
+    local real_select = vim.ui.select
+    ---@diagnostic disable-next-line: duplicate-set-field
+    vim.ui.select = function(items, _, cb)
+      for _, it in ipairs(items) do
+        if it.display == ".pick_me" then
+          return cb(it)
+        end
+      end
+      cb(nil)
+    end
+    vim.cmd("Chezmoi pick")
+    eq("select backend edits picked source", bufname(), pick_me)
+    vim.ui.select = real_select
+
+    clear_notes()
+    ct.config.picker = "nope"
+    vim.cmd("Chezmoi pick")
+    eq("unknown picker backend errors", has_note("unknown picker"), true)
+
+    local picked = {}
+    local function preload(mod, val)
+      package.preload[mod] = function()
+        return val
       end
     end
-    cb(nil)
-  end
-  vim.cmd("Chezmoi pick")
-  eq("select backend edits the picked source file", bufname(), pick_me)
-  vim.ui.select = real_select
-
-  clear_notes()
-  ct.config.picker = "nope"
-  vim.cmd("Chezmoi pick")
-  eq("unknown picker backend errors", has_note("unknown picker"), true)
-  ct.config.picker = nil
-end
-
--- _activate must not re-register encryption: its BufReadPre callback installs
--- buffer-local handlers for the file being read, and clearing the augroup
--- mid-read would drop them
-do
-  local count = function()
-    return #vim.api.nvim_get_autocmds({ group = "chezmoi-template.encryption" })
-  end
-  local before = count()
-  ct._activated = false
-  ct._activate()
-  eq("activate leaves the encryption augroup intact", count(), before)
-end
-
--- encryption: decrypt on read, re-encrypt on write, exclude patterns
-do
-  local age = SRC .. "/enc_roundtrip.age"
-  local f = assert(io.open(age, "wb"))
-  f:write("BINARYGARBAGE")
-  f:close()
-  fake["decrypt"] = { code = 0, stdout = "s3cret line\n" }
-  vim.cmd.edit(vim.fn.fnameescape(age))
-  local eb = vim.api.nvim_get_current_buf()
-  eq("encrypted file decrypts into the buffer", vim.api.nvim_buf_get_lines(eb, 0, -1, false), { "s3cret line" })
-  eq("decrypted buffer has no swapfile", vim.bo[eb].swapfile, false)
-  eq("decrypted buffer not marked modified", vim.bo[eb].modified, false)
-
-  fake["encrypt"] = { code = 0, stdout = "ENCRYPTED-BLOB" }
-  vim.api.nvim_buf_set_lines(eb, 0, -1, false, { "changed" })
-  vim.cmd.write()
-  local rf = assert(io.open(age, "rb"))
-  local on_disk = rf:read("*a")
-  rf:close()
-  eq("write goes through chezmoi encrypt", on_disk, "ENCRYPTED-BLOB")
-  eq("buffer unmodified after encrypted write", vim.bo[eb].modified, false)
-  vim.api.nvim_buf_delete(eb, { force = true })
-  os.remove(age)
-
-  local skip = SRC .. "/skipme.age"
-  local sf = assert(io.open(skip, "wb"))
-  sf:write("PLAIN")
-  sf:close()
-  vim.cmd.edit(vim.fn.fnameescape(skip))
-  local sb = vim.api.nvim_get_current_buf()
-  eq("excluded *.age opens raw", vim.api.nvim_buf_get_lines(sb, 0, -1, false), { "PLAIN" })
-  vim.api.nvim_buf_delete(sb, { force = true })
-  os.remove(skip)
-end
-
--- encryption never puts plaintext or a broken copy where the ciphertext was: a
--- failed decrypt refuses to save, a failed encrypt fails the :write, partial
--- writes and appends are refused, a reload does not stack handlers, the file is
--- replaced whole (mode kept), and a new file still goes through chezmoi encrypt
-do
-  local uv = vim.uv or vim.loop
-  local age = SRC .. "/enc_safety.age"
-  local function disk(path)
-    local rf = assert(io.open(path or age, "rb"))
-    local d = rf:read("*a")
-    rf:close()
-    return d
-  end
-  local f = assert(io.open(age, "wb"))
-  f:write("CIPHERTEXT")
-  f:close()
-
-  fake["decrypt"] = { code = 1, stdout = "", stderr = "no identity" }
-  fake["encrypt"] = { code = 0, stdout = "DOUBLE-ENCRYPTED" }
-  vim.cmd.edit(vim.fn.fnameescape(age))
-  local b = vim.api.nvim_get_current_buf()
-  eq("undecrypted buffer refuses to save", pcall(vim.cmd.write), false)
-  eq("undecrypted save leaves the ciphertext", disk(), "CIPHERTEXT")
-  eq(
-    "undecrypted buffer refuses a range write",
-    pcall(vim.cmd, "1write " .. vim.fn.fnameescape(SRC .. "/enc_range.age")),
-    false
-  )
-
-  local function handlers()
-    return #vim.api.nvim_get_autocmds({ group = "chezmoi-template.encryption", buffer = b })
-  end
-  fake["decrypt"] = { code = 0, stdout = "plain\n" }
-  vim.cmd("edit!")
-  local n = handlers()
-  vim.cmd("edit!")
-  eq("reload does not stack encryption handlers", handlers(), n)
-  eq("reload after a failed decrypt decrypts", vim.api.nvim_buf_get_lines(b, 0, -1, false), { "plain" })
-
-  vim.api.nvim_buf_set_lines(b, 0, -1, false, { "edited", "two lines, so :1write is partial" })
-  fake["encrypt"] = { code = 1, stdout = "", stderr = "no recipients" }
-  clear_notes()
-  eq("failed encrypt fails the write", pcall(vim.cmd.write), false)
-  eq("failed encrypt is reported", has_note("no recipients"), true)
-  eq("failed encrypt keeps the buffer modified", vim.bo[b].modified, true)
-  eq("failed encrypt leaves the file alone", disk(), "CIPHERTEXT")
-
-  fake["encrypt"] = { code = 0, stdout = "ENCRYPTED" }
-  eq("partial write is refused", pcall(vim.cmd, "1write!"), false)
-  eq("append is refused", pcall(vim.cmd, "write >>"), false)
-  eq("refused writes leave the file alone", disk(), "CIPHERTEXT")
-
-  local range = SRC .. "/enc_range.age"
-  vim.cmd("1write " .. vim.fn.fnameescape(range))
-  eq("range to another file is encrypted", disk(range), "ENCRYPTED")
-  eq("range write encrypts only the range", stdin["encrypt"], "edited\n")
-  eq("range write leaves the buffer modified", vim.bo[b].modified, true)
-  os.remove(range)
-  fake["encrypt"] = { code = 1, stdout = "", stderr = "no recipients" }
-  clear_notes()
-  eq("failed range encrypt fails the write", pcall(vim.cmd, "1write " .. vim.fn.fnameescape(range)), false)
-  eq("failed range encrypt is reported", has_note("no recipients"), true)
-  eq("failed range encrypt writes nothing", uv.fs_stat(range), nil)
-  fake["encrypt"] = { code = 0, stdout = "ENCRYPTED" }
-
-  uv.fs_chmod(age, 384) -- 0600
-  vim.cmd.write()
-  eq("encrypted write replaces the file", disk(), "ENCRYPTED")
-  eq("encrypted write leaves no temp file", uv.fs_stat(SRC .. "/.enc_safety.age.tmp"), nil)
-  if vim.fn.has("win32") == 0 then
-    eq("encrypted write keeps the file mode", uv.fs_stat(age).mode % 512, 384)
-  end
-  vim.api.nvim_buf_delete(b, { force = true })
-  os.remove(age)
-
-  local new = SRC .. "/enc_new.age"
-  vim.cmd.edit(vim.fn.fnameescape(new))
-  local nb = vim.api.nvim_get_current_buf()
-  eq("new encrypted file gets no swapfile", vim.bo[nb].swapfile, false)
-  vim.api.nvim_buf_set_lines(nb, 0, -1, false, { "fresh secret" })
-  vim.cmd.write()
-  eq("new encrypted file is written encrypted", disk(new), "ENCRYPTED")
-  vim.api.nvim_buf_delete(nb, { force = true })
-  os.remove(new)
-
-  -- disabled, excluded, unmanaged: a new *.age is left to the normal write
-  local plain_new = SRC .. "/skipme_new.age"
-  vim.cmd.edit(vim.fn.fnameescape(plain_new))
-  local pb = vim.api.nvim_get_current_buf()
-  local armed = vim.api.nvim_get_autocmds({ group = "chezmoi-template.encryption", buffer = pb })
-  eq("excluded new *.age gets no encryption handler", #armed, 0)
-  vim.api.nvim_buf_delete(pb, { force = true })
-end
-
--- encryption must survive the two-call setup order: the plugin/ bootstrap runs
--- setup({}) with encryption off, then lazy.nvim merges `opts` and turns it on.
--- _register() only runs once, so deciding there left the augroup missing and
--- every *.age file opening as ciphertext.
-do
-  local armed = function()
-    local ok, aus = pcall(vim.api.nvim_get_autocmds, { group = "chezmoi-template.encryption" })
-    return ok and #aus > 0
-  end
-  ct.config.encryption.enabled = false
-  ct._registered = nil
-  pcall(vim.api.nvim_del_augroup_by_name, "chezmoi-template.encryption")
-
-  ct.setup({}) -- plugin/chezmoi-template.lua bootstrap: defaults, encryption off
-  ct.setup({ encryption = { enabled = true } }) -- lazy.nvim opts merge
-  eq("setup after registration still arms encryption", armed(), true)
-
-  local age = SRC .. "/enc_late_arm.age"
-  local f = assert(io.open(age, "wb"))
-  f:write("CIPHERTEXT")
-  f:close()
-  fake["decrypt"] = { code = 0, stdout = "armed late\n" }
-  vim.cmd.edit(vim.fn.fnameescape(age))
-  local lb = vim.api.nvim_get_current_buf()
-  eq("*.age decrypts when opts enabled it", vim.api.nvim_buf_get_lines(lb, 0, -1, false), { "armed late" })
-  vim.api.nvim_buf_delete(lb, { force = true })
-  os.remove(age)
-
-  -- the re-run of _register() recreated what _activate() had torn down: the
-  -- bootstrap triggers and the lazy :Chezmoi stub (which delegates back to
-  -- :Chezmoi and only terminates because _activate() swaps in the real command
-  -- — already activated here, so it would recurse). Restore the activated state
-  -- for the later cases.
-  pcall(vim.api.nvim_del_augroup_by_name, "chezmoi-template.bootstrap")
-  require("chezmoi-template.commands").setup()
-end
-
--- inject autocmds: BufReadPre seeds real *.tmpl reads; .chezmoitemplates/
--- partials get forced to gotmpl on BufReadPost
-do
-  local prev_target = fake["target-path"]
-  fake["target-path"] = { code = 1, stdout = "" } -- unavailable -> name fallback
-  resolve.invalidate()
-  local m0 = spawns["managed"] or 0
-  -- .json target: filetype detectable from the name alone (deterministic)
-  local tmpl = SRC .. "/dot_seed_check.json.tmpl"
-  local f = assert(io.open(tmpl, "w"))
-  f:write('{ "os": "{{ .chezmoi.os }}" }\n')
-  f:close()
-  vim.cmd.edit(vim.fn.fnameescape(tmpl))
-  local b = vim.api.nvim_get_current_buf()
-  eq("BufReadPre seeds target ft for *.tmpl", vim.b[b].chezmoi_target_ft, "json")
-  eq("*.tmpl gets gotmpl filetype", vim.bo[b].filetype, "gotmpl")
-  eq("opening *.tmpl spawns no managed", spawns["managed"] or 0, m0)
-  vim.api.nvim_buf_delete(b, { force = true })
-  os.remove(tmpl)
-
-  vim.fn.mkdir(SRC .. "/.chezmoitemplates", "p")
-  -- .json: detectable from the filename alone (.sh needs buffer contents)
-  local partial = SRC .. "/.chezmoitemplates/greeting.json"
-  local pf = assert(io.open(partial, "w"))
-  pf:write("{}\n")
-  pf:close()
-  vim.cmd.edit(vim.fn.fnameescape(partial))
-  local pb = vim.api.nvim_get_current_buf()
-  eq("partials seed ft from basename", vim.b[pb].chezmoi_target_ft, "json")
-  eq("partials forced to gotmpl", vim.bo[pb].filetype, "gotmpl")
-  vim.api.nvim_buf_delete(pb, { force = true })
-  os.remove(partial)
-  vim.fn.delete(SRC .. "/.chezmoitemplates", "d")
-  fake["target-path"] = prev_target
-end
-
--- inject autocmds: a plain (non-template) managed source is typed from its
--- deployed path — dot_zshrc detects as conf or nothing on its own name —
--- without spawning `chezmoi managed`.
-do
-  local plain = SRC .. "/dot_plain_check"
-  local f = assert(io.open(plain, "w"))
-  f:write("# plain\nexport PLAIN=1\n")
-  f:close()
-  local prev_target = fake["target-path"]
-  -- no deploy target (target-path fails): filetype untouched.
-  -- First, because a positive target_path mapping survives invalidate().
-  fake["target-path"] = { code = 1, stdout = "" }
-  resolve.invalidate()
-  local m0 = spawns["managed"] or 0
-  vim.cmd.edit(vim.fn.fnameescape(plain))
-  local b = vim.api.nvim_get_current_buf()
-  eq("plain file without target keeps its own filetype", vim.bo[b].filetype ~= "zsh", true)
-  eq("opening plain source without target spawns no managed", spawns["managed"] or 0, m0)
-  vim.api.nvim_buf_delete(b, { force = true })
-
-  fake["target-path"] = { code = 0, stdout = SRC .. "/.zshrc\n" }
-  resolve.invalidate()
-  vim.cmd.edit(vim.fn.fnameescape(plain))
-  b = vim.api.nvim_get_current_buf()
-  eq("plain managed file typed as its target", vim.bo[b].filetype, "zsh")
-  eq("plain managed file seeds target ft", vim.b[b].chezmoi_target_ft, "zsh")
-  eq("opening plain managed source spawns no managed", spawns["managed"] or 0, m0)
-  vim.api.nvim_buf_delete(b, { force = true })
-  os.remove(plain)
-  fake["target-path"] = prev_target
-  resolve.invalidate()
-end
-
--- picker: each plugin backend receives plugin-built entries (display + abs path)
-do
-  local pick_me = SRC .. "/dot_pick_me.tmpl" -- created in the select test above
-  local picked = {}
-  package.preload["snacks"] = function()
-    return {
+    preload("snacks", {
       picker = {
         pick = function(o)
           picked.snacks = o
@@ -2276,10 +1648,9 @@ do
           return "N:" .. name, "NameHl"
         end,
       },
-    }
-  end
-  package.preload["telescope.pickers"] = function()
-    return {
+    })
+    preload("snacks.picker.preview", { file = function() end })
+    preload("telescope.pickers", {
       new = function(_, opts)
         return {
           find = function()
@@ -2287,302 +1658,394 @@ do
           end,
         }
       end,
-    }
-  end
-  package.preload["telescope.finders"] = function()
-    return {
+    })
+    preload("telescope.finders", {
       new_table = function(o)
         return o
       end,
-    }
-  end
-  package.preload["telescope.previewers"] = function()
-    return {
+    })
+    preload("telescope.previewers", {
       new_buffer_previewer = function(o)
         return o
       end,
-    }
-  end
-  package.preload["telescope.config"] = function()
-    return { values = {
-      generic_sorter = function() end,
-      buffer_previewer_maker = function() end,
-    } }
-  end
-  package.preload["fzf-lua"] = function()
-    return {
+    })
+    preload(
+      "telescope.config",
+      { values = { generic_sorter = function() end, buffer_previewer_maker = function() end } }
+    )
+    preload("fzf-lua", {
       fzf_exec = function(lines, o)
         picked.fzf = { lines = lines, opts = o }
       end,
-    }
-  end
-  package.preload["fzf-lua.previewer.builtin"] = function()
-    return {
+    })
+    preload("fzf-lua.previewer.builtin", {
       buffer_or_file = {
         extend = function()
           return { super = { new = function() end, preview_buf_post = function() end } }
         end,
       },
-    }
-  end
-  package.preload["snacks.picker.preview"] = function()
-    return { file = function() end }
-  end
-  package.preload["mini.pick"] = function()
-    return {
+    })
+    preload("mini.pick", {
       start = function(o)
         picked.mini = o
       end,
       default_preview = function() end,
-    }
-  end
+    })
 
-  local function by_display(items, key)
-    for _, it in ipairs(items) do
-      if it[key] == ".pick_me" then
-        return it
+    local function by_display(items, key)
+      for _, it in ipairs(items) do
+        if it[key] == ".pick_me" then
+          return it
+        end
       end
     end
-  end
 
-  ct.config.picker = "snacks"
-  vim.cmd("Chezmoi pick")
-  local sitem = by_display(picked.snacks.items, "text")
-  eq("snacks gets display text + abs file", { sitem.text, sitem.file }, { ".pick_me", pick_me })
-  -- entry icons resolve the source path to its deploy target (mini.icons fake
-  -- echoes the name it was asked for), so path-context filetypes (.ssh/config,
-  -- git/config) get their real icon; plain files fall back to the name lookup
-  local chunk = picked.snacks.format(sitem)[1][1]
-  eq("snacks icon resolves to the deploy target", chunk, SRC .. "/.pick_me ")
-  local plain = picked.snacks.format({ text = "run.lua", file = SRC .. "/run.lua" })[1][1]
-  eq("snacks icon falls back for plain files", plain, "N:run.lua ")
+    ct.config.picker = "snacks"
+    vim.cmd("Chezmoi pick")
+    local sitem = by_display(picked.snacks.items, "text")
+    eq("snacks entries and icons", {
+      sitem.text,
+      sitem.file,
+      picked.snacks.format(sitem)[1][1],
+      picked.snacks.format({ text = "run.lua", file = SRC .. "/run.lua" })[1][1],
+    }, { ".pick_me", pick_me, SRC .. "/.pick_me ", "N:run.lua " })
 
-  ct.config.picker = "telescope"
-  vim.cmd("Chezmoi pick")
-  local tentry
-  for _, e in ipairs(picked.telescope.finder.results) do
-    if e.display == ".pick_me" then
-      tentry = picked.telescope.finder.entry_maker(e)
+    ct.config.picker = "telescope"
+    vim.cmd("Chezmoi pick")
+    local tentry
+    for _, e in ipairs(picked.telescope.finder.results) do
+      if e.display == ".pick_me" then
+        tentry = picked.telescope.finder.entry_maker(e)
+      end
     end
-  end
-  eq("telescope entry maps display to source path", { tentry.display, tentry.path }, { ".pick_me", pick_me })
+    eq("telescope entry maps display to source", { tentry.display, tentry.path }, { ".pick_me", pick_me })
 
-  ct.config.picker = "fzf-lua"
-  vim.cmd("Chezmoi pick")
-  eq("fzf-lua gets display lines", vim.tbl_contains(picked.fzf.lines, ".pick_me"), true)
-  picked.fzf.opts.actions["default"]({ ".pick_me" })
-  eq("fzf-lua default action opens the source", bufname(), pick_me)
+    ct.config.picker = "fzf-lua"
+    vim.cmd("Chezmoi pick")
+    picked.fzf.opts.actions["default"]({ ".pick_me" })
+    eq(
+      "fzf-lua lines and default action",
+      { vim.tbl_contains(picked.fzf.lines, ".pick_me"), bufname() },
+      { true, pick_me }
+    )
 
-  ct.config.picker = "mini"
-  vim.cmd("Chezmoi pick")
-  local mitem = by_display(picked.mini.source.items, "text")
-  eq("mini gets display text + abs path", { mitem.text, mitem.path }, { ".pick_me", pick_me })
+    ct.config.picker = "mini"
+    vim.cmd("Chezmoi pick")
+    local mitem = by_display(picked.mini.source.items, "text")
+    eq("mini entry maps display to source", { mitem.text, mitem.path }, { ".pick_me", pick_me })
 
-  -- exclude semantics: user patterns stack on the internals defaults instead
-  -- of replacing them; exclude = false lifts every filter
-  local rootf = SRC .. "/.chezmoiroot"
-  local rff = assert(io.open(rootf, "w"))
-  rff:write("x")
-  rff:close()
-  local function displays()
-    local out = {}
-    for _, it in ipairs(picked.snacks.items) do
-      out[it.text] = true
+    -- exclude stacking and exclude = false
+    with_file(SRC .. "/.chezmoiroot", "x", function()
+      local function displays()
+        local out = {}
+        for _, it in ipairs(picked.snacks.items) do
+          out[it.text] = true
+        end
+        return out
+      end
+      ct.config.picker = { backend = "snacks", exclude = { "pick_me" } }
+      vim.cmd("Chezmoi pick")
+      local shown = displays()
+      eq("user exclude stacks with defaults", { shown[".pick_me"], shown[".chezmoiroot"] }, { nil, nil })
+      ct.config.picker = { backend = "snacks", exclude = false }
+      vim.cmd("Chezmoi pick")
+      shown = displays()
+      eq("exclude = false shows everything", { shown[".pick_me"], shown[".chezmoiroot"] }, { true, true })
+    end)
+
+    -- decrypted previews across all 4 backends + once-per-session cache
+    with_file(SRC .. "/enc_pick.tmpl.age", "CIPHERTEXT", function(enc_pick)
+      with_fake({
+        ["target-path"] = { code = 0, stdout = SRC .. "/.zshrc\n" },
+        decrypt = { code = 0, stdout = "secret {{ .x }}\n" },
+        managed = { code = 0, stdout = enc_pick .. "\n" },
+      }, function()
+        local d0 = spawns["decrypt"] or 0
+        local pv1, pv2, pv3, pv4 = make_buf(), make_buf(), make_buf(), make_buf()
+
+        ct.config.picker = "snacks"
+        vim.cmd("Chezmoi pick")
+        picked.snacks.preview({ buf = pv1, item = { file = enc_pick } })
+        picked.snacks.preview({ buf = pv1, item = { file = enc_pick } })
+        eq("snacks decrypted preview and session cache", {
+          vim.api.nvim_buf_get_lines(pv1, 0, -1, false),
+          vim.bo[pv1].filetype,
+          vim.b[pv1].chezmoi_target_ft,
+          spawns["decrypt"],
+        }, { { "secret {{ .x }}" }, "gotmpl", "zsh", d0 + 1 })
+
+        ct.config.picker = "telescope"
+        vim.cmd("Chezmoi pick")
+        local eentry, pentry
+        for _, e in ipairs(picked.telescope.finder.results) do
+          if e.abs == enc_pick then
+            eentry = picked.telescope.finder.entry_maker(e)
+          elseif e.abs == pick_me then
+            pentry = picked.telescope.finder.entry_maker(e)
+          end
+        end
+        picked.telescope.previewer.define_preview({ state = { bufnr = pv2 } }, eentry)
+        local made = false
+        require("telescope.config").values.buffer_previewer_maker = function()
+          made = true
+        end
+        picked.telescope.previewer.define_preview({ state = { bufnr = pv2 } }, pentry)
+        eq("telescope decrypted preview and plain fallthrough", {
+          vim.api.nvim_buf_get_lines(pv2, 0, -1, false),
+          made,
+        }, { { "secret {{ .x }}" }, true })
+
+        ct.config.picker = "fzf-lua"
+        vim.cmd("Chezmoi pick")
+        picked.fzf.opts.previewer.preview_buf_post({ preview_bufnr = pv3 }, { path = enc_pick })
+        eq("fzf-lua preview decrypts", vim.api.nvim_buf_get_lines(pv3, 0, -1, false), { "secret {{ .x }}" })
+
+        ct.config.picker = "mini"
+        vim.cmd("Chezmoi pick")
+        picked.mini.source.preview(pv4, { path = enc_pick })
+        eq("mini preview decrypts", vim.api.nvim_buf_get_lines(pv4, 0, -1, false), { "secret {{ .x }}" })
+
+        for _, b in ipairs({ pv1, pv2, pv3, pv4 }) do
+          vim.api.nvim_buf_delete(b, { force = true })
+        end
+      end)
+    end)
+
+    ct.config.picker = nil
+    local pb2 = vim.fn.bufnr(pick_me)
+    if pb2 ~= -1 then
+      vim.api.nvim_buf_delete(pb2, { force = true })
     end
-    return out
-  end
-  ct.config.picker = { backend = "snacks", exclude = { "pick_me" } }
-  vim.cmd("Chezmoi pick")
-  local shown = displays()
-  eq("user exclude hides its pattern", shown[".pick_me"], nil)
-  eq("internals defaults still apply alongside it", shown[".chezmoiroot"], nil)
-  ct.config.picker = { backend = "snacks", exclude = false }
-  vim.cmd("Chezmoi pick")
-  shown = displays()
-  eq("exclude = false shows everything", { shown[".pick_me"], shown[".chezmoiroot"] }, { true, true })
-  os.remove(rootf)
-
-  -- decrypted preview: every backend's previewer swaps the raw age/gpg armor
-  -- for `chezmoi decrypt` output, typed as the deployed target (gotmpl for
-  -- *.tmpl.age), decrypting each file once per picker session
-  local enc_pick = SRC .. "/enc_pick.tmpl.age"
-  local ef = assert(io.open(enc_pick, "wb"))
-  ef:write("CIPHERTEXT")
-  ef:close()
-  fake["decrypt"] = { code = 0, stdout = "secret {{ .x }}\n" }
-  fake["managed"] = { code = 0, stdout = enc_pick .. "\n" }
-  resolve.invalidate()
-  local d0 = spawns["decrypt"] or 0
-
-  ct.config.picker = "snacks"
-  vim.cmd("Chezmoi pick")
-  local pv1 = vim.api.nvim_create_buf(false, true)
-  picked.snacks.preview({ buf = pv1, item = { file = enc_pick } })
-  eq("snacks preview decrypts", vim.api.nvim_buf_get_lines(pv1, 0, -1, false), { "secret {{ .x }}" })
-  eq("tmpl.age preview typed gotmpl", vim.bo[pv1].filetype, "gotmpl")
-  eq("decrypted preview seeds target ft", vim.b[pv1].chezmoi_target_ft, "zsh")
-  picked.snacks.preview({ buf = pv1, item = { file = enc_pick } })
-  eq("preview decrypts once per session", spawns["decrypt"], d0 + 1)
-
-  ct.config.picker = "telescope"
-  vim.cmd("Chezmoi pick")
-  local eentry, pentry
-  for _, e in ipairs(picked.telescope.finder.results) do
-    if e.abs == enc_pick then
-      eentry = picked.telescope.finder.entry_maker(e)
-    elseif e.abs == pick_me then
-      pentry = picked.telescope.finder.entry_maker(e)
-    end
-  end
-  local pv2 = vim.api.nvim_create_buf(false, true)
-  picked.telescope.previewer.define_preview({ state = { bufnr = pv2 } }, eentry)
-  eq("telescope preview decrypts", vim.api.nvim_buf_get_lines(pv2, 0, -1, false), { "secret {{ .x }}" })
-  -- a plain entry falls through to telescope's own maker
-  local made = false
-  require("telescope.config").values.buffer_previewer_maker = function()
-    made = true
-  end
-  picked.telescope.previewer.define_preview({ state = { bufnr = pv2 } }, pentry)
-  eq("plain entry falls through to the maker", made, true)
-
-  ct.config.picker = "fzf-lua"
-  vim.cmd("Chezmoi pick")
-  local pv3 = vim.api.nvim_create_buf(false, true)
-  picked.fzf.opts.previewer.preview_buf_post({ preview_bufnr = pv3 }, { path = enc_pick })
-  eq("fzf-lua preview decrypts", vim.api.nvim_buf_get_lines(pv3, 0, -1, false), { "secret {{ .x }}" })
-
-  ct.config.picker = "mini"
-  vim.cmd("Chezmoi pick")
-  local pv4 = vim.api.nvim_create_buf(false, true)
-  picked.mini.source.preview(pv4, { path = enc_pick })
-  eq("mini preview decrypts", vim.api.nvim_buf_get_lines(pv4, 0, -1, false), { "secret {{ .x }}" })
-
-  for _, b in ipairs({ pv1, pv2, pv3, pv4 }) do
-    vim.api.nvim_buf_delete(b, { force = true })
-  end
-  os.remove(enc_pick)
-
-  ct.config.picker = nil
-  local pb2 = vim.fn.bufnr(pick_me)
-  if pb2 ~= -1 then
-    vim.api.nvim_buf_delete(pb2, { force = true })
-  end
-  os.remove(pick_me)
+  end)
 end
 
--- encryption.text: the read-only decrypt for preview consumers gates on the
--- same eligibility as the transparent layer
+-- encryption: _activate safety, roundtrip, exclude, write safety, late setup, encryption.text
 do
+  local before = #vim.api.nvim_get_autocmds({ group = "chezmoi-template.encryption" })
+  ct._activated = false
+  ct._activate()
+  eq(
+    "activate leaves encryption augroup intact",
+    #vim.api.nvim_get_autocmds({ group = "chezmoi-template.encryption" }),
+    before
+  )
+
+  with_file(SRC .. "/enc_roundtrip.age", "BINARYGARBAGE", function(age)
+    fake["decrypt"] = { code = 0, stdout = "s3cret line\n" }
+    vim.cmd.edit(vim.fn.fnameescape(age))
+    local eb = vim.api.nvim_get_current_buf()
+    eq("encrypted read decrypts with no swapfile", {
+      vim.api.nvim_buf_get_lines(eb, 0, -1, false),
+      vim.bo[eb].swapfile,
+      vim.bo[eb].modified,
+    }, { { "s3cret line" }, false, false })
+    fake["encrypt"] = { code = 0, stdout = "ENCRYPTED-BLOB" }
+    vim.api.nvim_buf_set_lines(eb, 0, -1, false, { "changed" })
+    vim.cmd.write()
+    eq(
+      "encrypted write updates disk and clears modified",
+      { read_bytes(age), vim.bo[eb].modified },
+      { "ENCRYPTED-BLOB", false }
+    )
+    vim.api.nvim_buf_delete(eb, { force = true })
+  end)
+
+  with_file(SRC .. "/skipme.age", "PLAIN", function(skip)
+    vim.cmd.edit(vim.fn.fnameescape(skip))
+    local sb = vim.api.nvim_get_current_buf()
+    eq("excluded *.age opens raw", vim.api.nvim_buf_get_lines(sb, 0, -1, false), { "PLAIN" })
+    vim.api.nvim_buf_delete(sb, { force = true })
+  end)
+
+  with_file(SRC .. "/enc_safety.age", "CIPHERTEXT", function(age)
+    fake["decrypt"] = { code = 1, stdout = "", stderr = "no identity" }
+    fake["encrypt"] = { code = 0, stdout = "DOUBLE-ENCRYPTED" }
+    vim.cmd.edit(vim.fn.fnameescape(age))
+    local b = vim.api.nvim_get_current_buf()
+    local range = SRC .. "/enc_range.age"
+    eq("undecrypted buffer refuses save and range write", {
+      pcall(vim.cmd.write),
+      read_bytes(age),
+      (pcall(vim.cmd, "1write " .. vim.fn.fnameescape(range))),
+    }, { false, "CIPHERTEXT", false })
+
+    fake["decrypt"] = { code = 0, stdout = "plain\n" }
+    vim.cmd("edit!")
+    local n = #vim.api.nvim_get_autocmds({ group = "chezmoi-template.encryption", buffer = b })
+    vim.cmd("edit!")
+    eq("reload decrypts without stacking handlers", {
+      #vim.api.nvim_get_autocmds({ group = "chezmoi-template.encryption", buffer = b }),
+      vim.api.nvim_buf_get_lines(b, 0, -1, false),
+    }, { n, { "plain" } })
+
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, { "edited", "two lines, so :1write is partial" })
+    fake["encrypt"] = { code = 1, stdout = "", stderr = "no recipients" }
+    clear_notes()
+    eq("failed encrypt aborts write and keeps buffer/disk intact", {
+      pcall(vim.cmd.write),
+      has_note("no recipients"),
+      vim.bo[b].modified,
+      read_bytes(age),
+    }, { false, true, true, "CIPHERTEXT" })
+
+    fake["encrypt"] = { code = 0, stdout = "ENCRYPTED" }
+    eq("partial write and append refused", {
+      pcall(vim.cmd, "1write!"),
+      pcall(vim.cmd, "write >>"),
+      read_bytes(age),
+    }, { false, false, "CIPHERTEXT" })
+
+    vim.cmd("1write " .. vim.fn.fnameescape(range))
+    eq("range write to another file encrypts only range", {
+      read_bytes(range),
+      stdin["encrypt"],
+      vim.bo[b].modified,
+    }, { "ENCRYPTED", "edited\n", true })
+    os.remove(range)
+
+    fake["encrypt"] = { code = 1, stdout = "", stderr = "no recipients" }
+    clear_notes()
+    eq("failed range encrypt writes nothing", {
+      pcall(vim.cmd, "1write " .. vim.fn.fnameescape(range)),
+      has_note("no recipients"),
+      (uv.fs_stat(range)),
+    }, { false, true, nil })
+
+    fake["encrypt"] = { code = 0, stdout = "ENCRYPTED" }
+    uv.fs_chmod(age, 384)
+    vim.cmd.write()
+    eq("encrypted write replaces atomically with no temp file", {
+      read_bytes(age),
+      (uv.fs_stat(SRC .. "/.enc_safety.age.tmp")),
+    }, { "ENCRYPTED", nil })
+    if vim.fn.has("win32") == 0 then
+      eq("encrypted write keeps file mode", uv.fs_stat(age).mode % 512, 384)
+    end
+    vim.api.nvim_buf_delete(b, { force = true })
+  end)
+
+  local new = SRC .. "/enc_new.age"
+  vim.cmd.edit(vim.fn.fnameescape(new))
+  local nb = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(nb, 0, -1, false, { "fresh secret" })
+  vim.cmd.write()
+  eq(
+    "new encrypted file has no swapfile and writes encrypted",
+    { vim.bo[nb].swapfile, read_bytes(new) },
+    { false, "ENCRYPTED" }
+  )
+  vim.api.nvim_buf_delete(nb, { force = true })
+  os.remove(new)
+
+  vim.cmd.edit(vim.fn.fnameescape(SRC .. "/skipme_new.age"))
+  local pb = vim.api.nvim_get_current_buf()
+  eq(
+    "excluded new *.age gets no handler",
+    #vim.api.nvim_get_autocmds({ group = "chezmoi-template.encryption", buffer = pb }),
+    0
+  )
+  vim.api.nvim_buf_delete(pb, { force = true })
+
+  -- two-call setup order: bootstrap setup({}) then lazy.nvim setup({ encryption = { enabled = true } })
+  ct.config.encryption.enabled, ct._registered = false, nil
+  pcall(vim.api.nvim_del_augroup_by_name, "chezmoi-template.encryption")
+  ct.setup({})
+  ct.setup({ encryption = { enabled = true } })
+  local ok_e, aus = pcall(vim.api.nvim_get_autocmds, { group = "chezmoi-template.encryption" })
+  eq("setup after registration arms encryption", ok_e and #aus > 0, true)
+  with_file(SRC .. "/enc_late_arm.age", "CIPHERTEXT", function(age)
+    fake["decrypt"] = { code = 0, stdout = "armed late\n" }
+    vim.cmd.edit(vim.fn.fnameescape(age))
+    local lb = vim.api.nvim_get_current_buf()
+    eq("*.age decrypts when opts enabled it", vim.api.nvim_buf_get_lines(lb, 0, -1, false), { "armed late" })
+    vim.api.nvim_buf_delete(lb, { force = true })
+  end)
+  pcall(vim.api.nvim_del_augroup_by_name, "chezmoi-template.bootstrap")
+  require("chezmoi-template.commands").setup()
+
   local enc = require("chezmoi-template.encryption")
   ct.config.encryption.exclude = { "skipme" }
   fake["decrypt"] = { code = 0, stdout = "plain\n" }
-  eq("text decrypts a managed encrypted file", enc.text(SRC .. "/t.age"), "plain\n")
-  eq("text nil for a non-encrypted suffix", enc.text(SRC .. "/t.txt"), nil)
-  eq("text nil outside the source dir", enc.text("/outside/t.age"), nil)
-  eq("text nil for an excluded path", enc.text(SRC .. "/skipme.age"), nil)
+  eq("encryption.text eligibility", {
+    enc.text(SRC .. "/t.age"),
+    enc.text(SRC .. "/t.txt"),
+    enc.text("/outside/t.age"),
+    enc.text(SRC .. "/skipme.age"),
+  }, { "plain\n", nil, nil, nil })
   fake["decrypt"] = { code = 1, stderr = "boom" }
-  eq("text nil when decryption fails", enc.text(SRC .. "/t.age"), nil)
+  eq("encryption.text nil on failure", enc.text(SRC .. "/t.age"), nil)
   ct.config.encryption.enabled = false
-  eq("text nil while encryption is disabled", enc.text(SRC .. "/t.age"), nil)
+  eq("encryption.text nil while disabled", enc.text(SRC .. "/t.age"), nil)
   ct.config.encryption.enabled = true
 end
 
--- inject directive: only runs where the gotmpl parser exists (skipped in CI)
-do
-  local b = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_lines(b, 0, -1, false, { "export A=1", '{{ if eq .chezmoi.os "darwin" }}', "brew", "{{ end }}" })
-  vim.b[b].chezmoi_target_lang = "lua" -- any bundled parser
-  local ok_parser, parser = pcall(vim.treesitter.get_parser, b, "gotmpl")
-  if ok_parser and parser then
-    parser:parse(true)
-    local langs = vim.tbl_keys(parser:children())
-    eq("directive injects the seeded language", vim.tbl_contains(langs, "lua"), true)
-  end
-end
-
--- health: reports routed through a recorder
-do
-  local reports = {}
-  local real_health = vim.health
-  vim.health = setmetatable({}, {
-    __index = function(_, k)
-      return function(msg)
-        reports[#reports + 1] = k .. ": " .. tostring(msg)
-      end
-    end,
-  })
-  require("chezmoi-template.health").check()
-  vim.health = real_health
-  eq("health reports run", #reports >= 4, true)
-  eq("health mentions chezmoi binary", reports[2]:find("chezmoi executable", 1, true) ~= nil, true)
-end
-
--- apply.force appends --force to the apply command
-do
-  local fb = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(fb, SRC .. "/dot_force.tmpl")
-  vim.api.nvim_set_current_buf(fb)
-  fake["apply"] = { code = 0, stdout = "" }
-  fake["target-path"] = { code = 0, stdout = SRC .. "/.force\n" }
-  fake["managed"] = { code = 0, stdout = SRC .. "/dot_force.tmpl\n" }
-  resolve.invalidate()
-  ct.config.apply.force = true
-  clear_notes()
-  vim.cmd("Chezmoi apply")
-  vim.wait(1000, function()
-    return has_note("applied")
+-- inject autocmds: *.tmpl, partials, plain sources (all without spawning `managed`)
+with_fake({ ["target-path"] = { code = 1, stdout = "" } }, function()
+  local m0 = spawns["managed"] or 0
+  with_file(SRC .. "/dot_seed_check.json.tmpl", '{ "os": "{{ .chezmoi.os }}" }\n', function(tmpl)
+    vim.cmd.edit(vim.fn.fnameescape(tmpl))
+    local b = vim.api.nvim_get_current_buf()
+    eq("*.tmpl seeds ft as gotmpl without managed", {
+      vim.b[b].chezmoi_target_ft,
+      vim.bo[b].filetype,
+      spawns["managed"] or 0,
+    }, { "json", "gotmpl", m0 })
+    vim.api.nvim_buf_delete(b, { force = true })
   end)
-  eq("apply.force passes --force", vim.tbl_contains(sent["apply"], "--force"), true)
-  ct.config.apply.force = false
-  vim.api.nvim_buf_delete(fb, { force = true })
-end
 
--- list() pairs each target (from `managed --path-style absolute`) with its
--- source (from a single `source-path <t1> <t2> …` spawn, emitted in arg order).
-do
-  fake["managed"] = { code = 0, stdout = "/home/u/.zshrc\n/home/u/.gitconfig\n" }
-  fake["source-path"] = { code = 0, stdout = SRC .. "/dot_zshrc.tmpl\n" .. SRC .. "/dot_gitconfig\n" }
-  resolve.invalidate()
-  local files = ct.list()
-  eq("list returns one entry per managed file", #files, 2)
-  eq("list pairs source with its target", files[1].source, SRC .. "/dot_zshrc.tmpl")
-  eq("list carries target", files[1].target, "/home/u/.zshrc")
-  eq("list keeps arg order for the second entry", files[2].source, SRC .. "/dot_gitconfig")
-end
+  vim.fn.mkdir(SRC .. "/.chezmoitemplates", "p")
+  with_file(SRC .. "/.chezmoitemplates/greeting.json", "{}\n", function(partial)
+    vim.cmd.edit(vim.fn.fnameescape(partial))
+    local pb = vim.api.nvim_get_current_buf()
+    eq("partials seed ft and force gotmpl", { vim.b[pb].chezmoi_target_ft, vim.bo[pb].filetype }, { "json", "gotmpl" })
+    vim.api.nvim_buf_delete(pb, { force = true })
+  end)
+  vim.fn.delete(SRC .. "/.chezmoitemplates", "d")
 
--- edit(target) opens the resolved source file
-do
-  fake["source-path"] = { code = 0, stdout = SRC .. "/dot_gitconfig.tmpl\n" }
-  ct.edit("~/.gitconfig")
-  eq("edit opens the resolved source", bufname(), SRC .. "/dot_gitconfig.tmpl")
-end
+  with_file(SRC .. "/dot_plain_check", "# plain\nexport PLAIN=1\n", function(plain)
+    vim.cmd.edit(vim.fn.fnameescape(plain))
+    local b = vim.api.nvim_get_current_buf()
+    eq("plain file without target keeps ft and skips managed", {
+      vim.bo[b].filetype ~= "zsh",
+      spawns["managed"] or 0,
+    }, { true, m0 })
+    vim.api.nvim_buf_delete(b, { force = true })
 
--- inject.exclude leaves matching source paths as plain gotmpl (no target lang).
--- The match runs on the normalized (forward-slash) path, so a "/"-separator
--- pattern is portable — on Windows seed_buffer normalizes the backslash path
--- before matching (that OS-specific leg is verified by the Windows CI run).
-do
-  local prev_target = fake["target-path"]
-  fake["target-path"] = { code = 1, stdout = "" } -- unavailable -> name-based ft fallback
-  resolve.invalidate()
-  ct.config.inject.exclude = { "dot_config/excluded" } -- pattern spans a "/"
-  local xb = vim.api.nvim_create_buf(false, true)
+    with_fake({ ["target-path"] = { code = 0, stdout = SRC .. "/.zshrc\n" } }, function()
+      vim.cmd.edit(vim.fn.fnameescape(plain))
+      b = vim.api.nvim_get_current_buf()
+      eq("plain managed file typed as target without managed", {
+        vim.bo[b].filetype,
+        vim.b[b].chezmoi_target_ft,
+        spawns["managed"] or 0,
+      }, { "zsh", "zsh", m0 })
+      vim.api.nvim_buf_delete(b, { force = true })
+    end)
+  end)
+
+  ct.config.inject.exclude = { "dot_config/excluded" }
+  local xb, yb = make_buf(), make_buf()
   require("chezmoi-template.inject").seed_buffer(xb, SRC .. "/private_dot_config/excluded.json.tmpl")
-  eq("inject.exclude '/'-pattern skips injection", vim.b[xb].chezmoi_target_lang, nil)
-  eq("inject.exclude '/'-pattern skips ft", vim.b[xb].chezmoi_target_ft, nil)
-  ct.config.inject.exclude = { "excluded%.json%.tmpl" } -- basename pattern still works
-  local yb = vim.api.nvim_create_buf(false, true)
+  ct.config.inject.exclude = { "excluded%.json%.tmpl" }
   require("chezmoi-template.inject").seed_buffer(yb, SRC .. "/dot_included.json.tmpl")
-  eq("non-excluded still seeds target ft", vim.b[yb].chezmoi_target_ft, "json")
+  eq("inject.exclude skips matches and seeds others", {
+    vim.b[xb].chezmoi_target_lang,
+    vim.b[xb].chezmoi_target_ft,
+    vim.b[yb].chezmoi_target_ft,
+  }, { nil, nil, "json" })
   ct.config.inject.exclude = {}
-  fake["target-path"] = prev_target
-end
+end)
 
--- the inject-chezmoi! directive itself: it is what injects, so it has to honor
--- inject.enabled and inject.exclude (an unseeded buffer takes its name fallback),
--- refuse gotmpl as a target (a template injecting itself recurses), and skip a
--- language whose parser is missing
+-- inject-chezmoi! directive + has_parser
 do
+  local b = make_buf(nil, { lines = { "export A=1", '{{ if eq .chezmoi.os "darwin" }}', "brew", "{{ end }}" } })
+  vim.b[b].chezmoi_target_lang = "lua"
+  local ok_p, parser = pcall(vim.treesitter.get_parser, b, "gotmpl")
+  if ok_p and parser then
+    parser:parse(true)
+    eq("directive injects seeded language", vim.tbl_contains(vim.tbl_keys(parser:children()), "lua"), true)
+  end
+
   local handler
   local real_add = vim.treesitter.query.add_directive
   vim.treesitter.query.add_directive = function(name, fn, opts)
@@ -2595,59 +2058,94 @@ do
   vim.treesitter.query.add_directive = real_add
 
   local function injected(name, lang)
-    local b = vim.api.nvim_create_buf(false, true)
-    vim.api.nvim_buf_set_name(b, name)
-    vim.b[b].chezmoi_target_lang = lang
+    local buf = make_buf(name)
+    vim.b[buf].chezmoi_target_lang = lang
     local md = {}
-    handler(nil, nil, b, nil, md)
-    vim.api.nvim_buf_delete(b, { force = true })
+    handler(nil, nil, buf, nil, md)
+    vim.api.nvim_buf_delete(buf, { force = true })
     return md["injection.language"]
   end
 
-  eq("directive injects the seeded language", injected("/x/seeded_a.tmpl", "lua"), "lua")
-  eq("directive falls back to the buffer name", injected("/x/dot_fallback.lua.tmpl"), "lua")
-  eq("directive skips a missing parser", injected("/x/seeded_b.tmpl", "no_such_lang_xyz"), nil)
-  eq("directive refuses a gotmpl target", injected("/x/literal_demo.tmpl"), nil)
+  eq("directive seeded, fallback, missing parser, gotmpl", {
+    injected("/x/seeded_a.tmpl", "lua"),
+    injected("/x/dot_fallback.lua.tmpl"),
+    injected("/x/seeded_b.tmpl", "no_such_lang_xyz"),
+    injected("/x/literal_demo.tmpl"),
+  }, { "lua", "lua", nil, nil })
   ct.config.inject.exclude = { "skip_inject" }
   eq("directive honors inject.exclude", injected("/x/skip_inject.lua.tmpl"), nil)
-  ct.config.inject.exclude = {}
-  ct.config.inject.enabled = false
+  ct.config.inject.exclude, ct.config.inject.enabled = {}, false
   eq("directive honors inject.enabled", injected("/x/disabled.lua.tmpl", "lua"), nil)
   ct.config.inject.enabled = true
-
-  eq("has_parser true for a bundled parser", resolve.has_parser("lua"), true)
-  eq("has_parser false for a missing parser", resolve.has_parser("no_such_lang_xyz"), false)
+  eq(
+    "has_parser bundled vs missing",
+    { resolve.has_parser("lua"), resolve.has_parser("no_such_lang_xyz") },
+    { true, false }
+  )
 end
 
--- _register wires encryption up front rather than leaving it to _activate: an
--- autocmd created while BufReadPre is already dispatching does not run for that
--- read, so the first encrypted file of a session would open as ciphertext. It
--- registers even with encryption off, because _register runs once while setup()
--- may run twice and the second call is what usually enables it — the callback
--- reads the flag itself. Last in the file — it re-runs registration.
+-- health, apply.force, public list() and edit()
+do
+  local reports, real_health = {}, vim.health
+  vim.health = setmetatable({}, {
+    __index = function(_, k)
+      return function(msg)
+        reports[#reports + 1] = k .. ": " .. tostring(msg)
+      end
+    end,
+  })
+  require("chezmoi-template.health").check()
+  vim.health = real_health
+  eq("health reports run", { #reports >= 4, reports[2]:find("chezmoi executable", 1, true) ~= nil }, { true, true })
+end
+
+with_fake({
+  apply = { code = 0, stdout = "" },
+  ["target-path"] = { code = 0, stdout = SRC .. "/.force\n" },
+  managed = { code = 0, stdout = SRC .. "/dot_force.tmpl\n" },
+}, function()
+  local fb = make_buf(SRC .. "/dot_force.tmpl", { listed = true, current = true })
+  ct.config.apply.force = true
+  clear_notes()
+  vim.cmd("Chezmoi apply")
+  wait_for(function()
+    return has_note("applied")
+  end)
+  eq("apply.force passes --force", vim.tbl_contains(sent["apply"], "--force"), true)
+  ct.config.apply.force = false
+  vim.api.nvim_buf_delete(fb, { force = true })
+end)
+
+with_fake({
+  managed = { code = 0, stdout = "/home/u/.zshrc\n/home/u/.gitconfig\n" },
+  ["source-path"] = { code = 0, stdout = SRC .. "/dot_zshrc.tmpl\n" .. SRC .. "/dot_gitconfig\n" },
+}, function()
+  local files = ct.list()
+  eq("ct.list pairs targets with sources in order", files, {
+    { source = SRC .. "/dot_zshrc.tmpl", target = "/home/u/.zshrc" },
+    { source = SRC .. "/dot_gitconfig", target = "/home/u/.gitconfig" },
+  })
+  fake["source-path"] = { code = 0, stdout = SRC .. "/dot_gitconfig.tmpl\n" }
+  ct.edit("~/.gitconfig")
+  eq("ct.edit opens resolved source", bufname(), SRC .. "/dot_gitconfig.tmpl")
+end)
+
+-- Last in file: _register arms encryption even when disabled, leaving *.age raw.
 do
   pcall(vim.api.nvim_del_augroup_by_name, "chezmoi-template.encryption")
-  ct.config.encryption.enabled = false
-  ct._registered = false
+  ct.config.encryption.enabled, ct._registered = false, false
   ct._register()
-  local ok, autocmds = pcall(vim.api.nvim_get_autocmds, { group = "chezmoi-template.encryption" })
-  eq("_register wires encryption regardless of the flag", ok and #autocmds > 0, true)
-
-  -- and with the flag off that registration stays inert: the callback bails
-  -- before touching the buffer, so a managed *.age opens as the raw bytes on disk
-  local off = SRC .. "/enc_disabled.age"
-  local f = assert(io.open(off, "wb"))
-  f:write("CIPHERTEXT")
-  f:close()
-  fake["decrypt"] = { code = 0, stdout = "must not appear\n" }
-  vim.cmd.edit(vim.fn.fnameescape(off))
-  local ob = vim.api.nvim_get_current_buf()
-  eq("*.age opens raw while encryption is disabled", vim.api.nvim_buf_get_lines(ob, 0, -1, false), { "CIPHERTEXT" })
-  vim.api.nvim_buf_delete(ob, { force = true })
-  os.remove(off)
+  local ok_e, aus = pcall(vim.api.nvim_get_autocmds, { group = "chezmoi-template.encryption" })
+  eq("_register wires encryption regardless of flag", ok_e and #aus > 0, true)
+  with_file(SRC .. "/enc_disabled.age", "CIPHERTEXT", function(off)
+    fake["decrypt"] = { code = 0, stdout = "must not appear\n" }
+    vim.cmd.edit(vim.fn.fnameescape(off))
+    local ob = vim.api.nvim_get_current_buf()
+    eq("*.age opens raw while encryption is disabled", vim.api.nvim_buf_get_lines(ob, 0, -1, false), { "CIPHERTEXT" })
+    vim.api.nvim_buf_delete(ob, { force = true })
+  end)
 end
 
--- flush coverage stats before exit (`nvim -l` may skip luacov's exit hook)
 if os.getenv("COVERAGE") then
   require("luacov.runner").shutdown()
 end
