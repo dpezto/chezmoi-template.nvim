@@ -18,9 +18,8 @@ encryption.
 ## Tests
 
 Behavior a user can hit gets a test that fails without the change. Codecov is
-informational: its PR comment lists uncovered patch lines, so cover the ones
-that are real behavior. Defensive guards and unreachable branches may stay
-uncovered; say why in the PR.
+informational (status checks only; PR comments are disabled). Defensive guards
+and unreachable branches may stay uncovered; say why in the PR.
 
 ## Architecture
 
