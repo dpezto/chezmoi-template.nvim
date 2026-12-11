@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.0.5](https://github.com/dpezto/chezmoi-template.nvim/compare/v3.0.4...v3.0.5) (2026-12-11)
+
+
+### Performance Improvements
+
+* **resolve:** stop blocking for seconds when opening a source file ([#60](https://github.com/dpezto/chezmoi-template.nvim/issues/60)) ([8408747](https://github.com/dpezto/chezmoi-template.nvim/commit/8408747c0940338418930ef6dfca0ad915dffb59))
+
 ## [3.0.4](https://github.com/dpezto/chezmoi-template.nvim/compare/v3.0.3...v3.0.4) (2026-12-08)
 
 
