@@ -1,9 +1,11 @@
 name: labeler
 
-on: [pull_request_target]
+on: [pull_request]
 
 jobs:
   size:
+    # Fork PRs get a read-only token; label same-repo and Dependabot PRs only.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: read
