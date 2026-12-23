@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: reviewdog/action-actionlint@21b0d2b49e827194ccb5d015624c00b5a84c093b # v1
+      - uses: reviewdog/action-actionlint@baca625080939c679f32b67cc19d618524b0adc2 # v1
   stylua:
     runs-on: ubuntu-latest
     steps:
@@ -42,7 +42,7 @@ jobs:
           Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
           Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\nvim-win64\bin"
       - if: runner.os != 'Windows'
-        uses: rhysd/action-setup-vim@febef33995d6649302e9d88dda81e071b68f16a7 # v1
+        uses: rhysd/action-setup-vim@6bdd3f21930f4d3603cae241f2addd0df566dad8 # v1
         with:
           neovim: true
           version: ${{ matrix.neovim }}
@@ -77,6 +77,6 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5
+      - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5
         with:
           release-type: simple
